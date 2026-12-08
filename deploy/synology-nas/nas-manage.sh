@@ -244,16 +244,30 @@ cmd_backup() {
   local ag_vol="${proj_name}_quant_agent_state"
   local gw_vol="${proj_name}_quant_gateway_state"
 
+  local host_uid host_gid archive_name
+  host_uid="$(id -u)"
+  host_gid="$(id -g)"
+  archive_name="$(basename "${archive}")"
+
   info "正在加密打包命名卷 (${ag_vol}, ${gw_vol}) 到 ${archive} ..."
   "${SUDO_CMD[@]}" "${DOCKER_BIN}" run --rm \
     -v "${ag_vol}:/backup_src/agent:ro" \
     -v "${gw_vol}:/backup_src/gateway:ro" \
     -v "${backup_dir}:/backup_out" \
     alpine:3.20 \
-    tar -czf "/backup_out/$(basename "${archive}")" -C /backup_src agent gateway
+    sh -ceu "umask 077 && tar -czf '/backup_out/${archive_name}' -C /backup_src agent gateway && chown ${host_uid}:${host_gid} '/backup_out/${archive_name}' && chmod 0600 '/backup_out/${archive_name}'"
 
-  chmod 0600 "${archive}" 2>/dev/null || "${SUDO_CMD[@]}" chmod 0600 "${archive}"
-  ok "备份完成 (权限 0600，可纳入群晖 Hyper Backup 加密备份)：${archive}"
+  ok "备份完成 (权限 0600，归属当前用户，可纳入群晖 Hyper Backup 加密备份)：${archive}"
+}
+
+warn_if_gateway_plugin_unconfigured() {
+  local ready_body=""
+  ready_body="$(curl -s -H "Host: 127.0.0.1:8788" http://127.0.0.1:8788/readyz 2>/dev/null || true)"
+  if printf '%s' "${ready_body}" | grep -Fq 'is not registered'; then
+    warn "提示：交易网关当前默认插件为 alpaca，但尚未在 http://127.0.0.1:8788 保存 Alpaca Paper API Key (PK...)。"
+    warn "  -> 测 Alpaca 模拟盘：请先通过 SSH 隧道打开 http://127.0.0.1:8788 保存 Paper Key 后再测；"
+    warn "  -> 零密钥本地联调测试：可在 .env 中将 QUANT_GATEWAY_DEFAULT_PLUGIN=papersim 后再执行 ./nas-manage.sh up。"
+  fi
 }
 
 usage() {
@@ -296,14 +310,17 @@ case "${ACTION}" in
     wait_local_health
     ;;
   doctor)
+    warn_if_gateway_plugin_unconfigured
     "${COMPOSE_CMD[@]}" -f "${COMPOSE_FILE}" exec quant-agent \
       /usr/local/bin/quant-agent doctor --config /etc/quant-agent/agent_config.txtpb "$@"
     ;;
   dry-run)
+    warn_if_gateway_plugin_unconfigured
     "${COMPOSE_CMD[@]}" -f "${COMPOSE_FILE}" exec quant-agent \
       /usr/local/bin/quant-agent run --once --dry-run --config /etc/quant-agent/agent_config.txtpb "$@"
     ;;
   run-once)
+    warn_if_gateway_plugin_unconfigured
     "${COMPOSE_CMD[@]}" -f "${COMPOSE_FILE}" exec quant-agent \
       /usr/local/bin/quant-agent run --once --config /etc/quant-agent/agent_config.txtpb "$@"
     ;;
