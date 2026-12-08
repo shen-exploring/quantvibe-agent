@@ -1,0 +1,13 @@
+# 可选本地源码编译覆盖文件（当 NAS 上并排克隆了 quantvibe-agent 和 quantvibe-trade-gateway 时使用）
+# 用法：./nas-manage.sh build-up
+services:
+  quant-agent:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: runtime
+
+  quantvibe-trade-gateway:
+    build:
+      context: ../../../quantvibe-trade-gateway
+      dockerfile: Dockerfile

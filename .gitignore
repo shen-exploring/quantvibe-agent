@@ -1,8 +1,10 @@
 /target
 .env
 .env.local
+.env.gateway
 agent_config.txtpb
 paper_sim_state.json
+deploy/synology-nas/backups/
 *.swp
 *.swo
 .DS_Store

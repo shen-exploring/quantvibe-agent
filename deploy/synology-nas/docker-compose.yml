@@ -1,0 +1,123 @@
+# =============================================================================
+# QuantVibe 群晖 Synology NAS 双容器零托管隔离部署栈
+# (兼容群晖 DSM 7.x Container Manager & Docker Compose v2.0+)
+# =============================================================================
+# 严格密钥与网络隔离边界：
+#   1. quant-agent (127.0.0.1:8787):
+#      仅保存 TRADE_GATEWAY_TOKEN、可选 AGENT_AI_API_KEY (BYOK 大模型) 与可选 QUANTVIBE_API_KEY。
+#      【严禁】在此容器挂载或填写任何券商 API Key (ALPACA_* / ROBINHOOD_*)！
+#   2. quantvibe-trade-gateway (127.0.0.1:8788):
+#      唯一持有券商 API Key (0600 加密只写金库) 与交易告警密钥，强制执行双层风控、
+#      开仓强制 GTC 止盈止损括号单 (Bracket)、交易偏好与人工审批。
+#
+# 访问方式（推荐 SSH 本地端口转发，无需暴露局域网端口，原生通过防 DNS 重绑定校验）：
+#   ssh -N -L 8787:127.0.0.1:8787 -L 8788:127.0.0.1:8788 <群晖用户名>@<群晖局域网IP>
+# =============================================================================
+
+services:
+  quant-agent:
+    image: docker.io/quantvibe/quant-agent:latest
+    container_name: quant-agent
+    user: "1000:1000"
+    depends_on:
+      - quantvibe-trade-gateway
+    environment:
+      QUANTVIBE_API_BASE_URL: ${QUANTVIBE_API_BASE_URL:-https://api.quantvibe.app}
+      QUANTVIBE_MCP_BASE_URL: ${QUANTVIBE_MCP_BASE_URL:-https://mcp.quantvibe.app}
+      QUANTVIBE_API_KEY: ${QUANTVIBE_API_KEY:-}
+      TRADE_GATEWAY_URL: ${TRADE_GATEWAY_URL:-http://quantvibe-trade-gateway:8788}
+      TRADE_GATEWAY_TOKEN: ${TRADE_GATEWAY_TOKEN:?请在 .env 中配置 >=16 位随机 TRADE_GATEWAY_TOKEN（或运行 ./nas-manage.sh up 自动生成）}
+      AGENT_AI_API_KEY: ${AGENT_AI_API_KEY:-}
+      QUANTVIBE_BROKER: trade_gateway
+      QUANTVIBE_STRICT_GATEWAY_ONLY: "1"
+      QUANTVIBE_ADAPTER: ${QUANTVIBE_ADAPTER:-deterministic}
+      QUANTVIBE_INTERVAL_SECONDS: ${QUANTVIBE_INTERVAL_SECONDS:-900}
+      QUANTVIBE_REQUIRE_BRACKET_ON_ENTRY: ${QUANTVIBE_REQUIRE_BRACKET_ON_ENTRY:-true}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
+      QUANTVIBE_SWARM_ENDPOINT: ${QUANTVIBE_SWARM_ENDPOINT:-}
+      QUANTVIBE_SWARM_HARNESS: ${QUANTVIBE_SWARM_HARNESS:-auto}
+      QUANTVIBE_SWARM_TOKEN: ${QUANTVIBE_SWARM_TOKEN:-}
+      QUANT_BARK_URL: ${QUANT_BARK_URL:-}
+      QUANT_BARK_ALLOWED_INTERNAL_HOSTS: ${QUANT_BARK_ALLOWED_INTERNAL_HOSTS:-}
+      QUANT_NOTIFY_HUB_BASE_URL: ${QUANT_NOTIFY_HUB_BASE_URL:-}
+      QUANT_NOTIFY_HUB_API_KEY: ${QUANT_NOTIFY_HUB_API_KEY:-}
+      QUANTVIBE_UI_BIND: 0.0.0.0:8787
+      QUANTVIBE_UI_WAIT_FOR_SETUP: ${QUANTVIBE_UI_WAIT_FOR_SETUP:-1}
+      QUANTVIBE_STATE_DIR: /var/lib/quant-agent
+    ports:
+      # 仅绑定 NAS 本机回环地址，配合 SSH 隧道安全访问 http://127.0.0.1:8787
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - ./agent_config.txtpb:/etc/quant-agent/agent_config.txtpb:ro
+      # 使用 Docker 命名卷规避群晖 /volume1 共享文件夹 Windows ACL 对 chmod 0600/0700 的权限干扰
+      - quant_agent_state:/var/lib/quant-agent
+    networks:
+      - platform-egress
+      - trade-exec-net
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
+    restart: unless-stopped
+
+  quantvibe-trade-gateway:
+    image: docker.io/quantvibe/quantvibe-trade-gateway:latest
+    container_name: quantvibe-trade-gateway
+    user: "1000:1000"
+    command:
+      - serve
+      - --allow-non-loopback
+    # 兼容群晖 Container Manager 旧版 Docker Compose 的标准字符串数组 env_file 语法
+    env_file:
+      - .env.gateway
+    environment:
+      QUANT_GATEWAY_BIND: 0.0.0.0:8788
+      QUANT_GATEWAY_ENVIRONMENT: ${QUANT_GATEWAY_ENVIRONMENT:-paper}
+      QUANT_GATEWAY_DEFAULT_PLUGIN: ${QUANT_GATEWAY_DEFAULT_PLUGIN:-alpaca}
+      QUANT_GATEWAY_REQUIRE_BRACKET_ON_ENTRY: ${QUANT_GATEWAY_REQUIRE_BRACKET_ON_ENTRY:-true}
+      QUANT_GATEWAY_ALLOW_OPTIONS: ${QUANT_GATEWAY_ALLOW_OPTIONS:-true}
+      QUANT_GATEWAY_VAULT_DIR: /var/lib/quantvibe-gateway/vault
+      TRADE_GATEWAY_AUTH_TOKEN: ${TRADE_GATEWAY_TOKEN:?请在 .env 中配置 >=16 位随机 TRADE_GATEWAY_TOKEN}
+      QUANT_ALLOW_LIVE_EXECUTION: ${QUANT_ALLOW_LIVE_EXECUTION:-0}
+      QUANT_CONFIRM_LIVE_EXECUTION: ${QUANT_CONFIRM_LIVE_EXECUTION:-false}
+      QUANT_BARK_URL: ${QUANT_BARK_URL:-}
+      QUANT_BARK_ALLOWED_INTERNAL_HOSTS: ${QUANT_BARK_ALLOWED_INTERNAL_HOSTS:-}
+      QUANT_NOTIFY_HUB_BASE_URL: ${QUANT_NOTIFY_HUB_BASE_URL:-}
+      QUANT_NOTIFY_HUB_API_KEY: ${QUANT_NOTIFY_HUB_API_KEY:-}
+    ports:
+      # 仅绑定 NAS 本机回环地址，配合 SSH 隧道安全访问 http://127.0.0.1:8788
+      - "127.0.0.1:8788:8788"
+    volumes:
+      - quant_gateway_state:/var/lib/quantvibe-gateway
+    networks:
+      - trade-exec-net
+      - broker-egress
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 128m
+    restart: unless-stopped
+
+networks:
+  platform-egress:
+    driver: bridge
+  broker-egress:
+    driver: bridge
+  trade-exec-net:
+    driver: bridge
+    internal: true
+
+volumes:
+  quant_agent_state:
+  quant_gateway_state:
