@@ -6,6 +6,7 @@ agent_config.txtpb
 agent-swarm.config.json
 acp-auth/
 paper_sim_state.json
+deploy/synology-nas/backups/
 *.swp
 *.swo
 .DS_Store

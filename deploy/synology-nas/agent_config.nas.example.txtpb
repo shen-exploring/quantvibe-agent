@@ -1,0 +1,58 @@
+# =============================================================================
+# QuantVibe NAS Agent 非机密运行配置 (Alpaca 模拟盘 Paper Trading 默认模板)
+# =============================================================================
+# 【重要】：严禁在此文件中填写任何 API Key 或密码（检测到密钥格式会直接拒绝启动）！
+# 所有密钥仅保存在 Web UI 0600 只写金库或 .env / .env.gateway 中。
+# =============================================================================
+
+agent_id: "nas-quant-agent-01"
+
+# 内置策略模板（可在 http://127.0.0.1:8787 网页随时可视化切换）：
+#   - system-value-core-quant   ($0 零大模型确定性 VOS-1 策略，适合初期无 LLM Key 验证全链路)
+#   - system-tactical-core      ($0 零大模型确定性 TOS-1 策略)
+#   - system-long-term-player   (LLM 长期复利与定义风险期权策略，配合 openai_compatible 使用)
+#   - system-short-term-alpha   (LLM 动量/催化剂策略)
+#   - system-value-core         (LLM 辅助 VOS-1)
+template_slug: "system-value-core-quant"
+
+# 决策适配器："deterministic" ($0 规则) | "openai_compatible" (自带 LLM Key)
+adapter: "deterministic"
+
+# 调度周期（秒）：默认 900 秒（15 分钟）检查一次
+interval_seconds: 900
+
+# 交易环境：初期默认 Alpaca 模拟盘 ("paper")
+execution_env: "paper"
+alpaca_paper: true
+confirm_live_trading: false
+
+# 市场数据与遥测策略（未配置 QUANTVIBE_API_KEY 时自动零云端调用、100% 独立通过网关获取实时盘口报价）
+upload_policy: "allowlist"
+api_base_url: "https://api.quantvibe.app"
+mcp_base_url: "https://mcp.quantvibe.app"
+
+# 容器内 Web UI 监听地址（由环境变量 QUANTVIBE_UI_BIND=0.0.0.0:8787 覆盖并仅映射宿主机 127.0.0.1:8787）
+ui_bind: "127.0.0.1:8787"
+
+# 监控标的池（自动规范化 BRK.B / BF.B 等多类别美股代码）
+symbols: ["NVDA", "MSFT", "AAPL", "BRK.B", "SPY"]
+benchmark_symbol: "SPY"
+
+push_telemetry: true
+commit_intents: true
+
+# 强制通过隔离的二进制 Protobuf 交易网关执行所有订单
+broker: "trade_gateway"
+trade_gateway_url: "http://quantvibe-trade-gateway:8788"
+starting_cash_usd: 10000.0
+
+# --- Stage A 硬性事前风控护栏 ---
+require_bracket_on_entry: true
+allow_market_orders: false
+allow_short: false
+allow_short_options: false
+allow_margin: false
+max_single_position_pct: 0.10
+max_order_notional_usd: 10000.0
+max_daily_drawdown_pct: 0.05
+max_orders_per_day: 20
