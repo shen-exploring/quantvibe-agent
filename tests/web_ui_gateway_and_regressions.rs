@@ -356,7 +356,11 @@ async fn brk_b_full_stack_canonicalization_alpaca_dexter_risk_engine_never_regre
                     .to_string()
                     .into_bytes(),
             ),
-            ("POST", p) if p.ends_with("/telemetry/snapshots") || p.ends_with("/telemetry/runs") => {
+            ("POST", p)
+                if p.ends_with("/telemetry/snapshots")
+                    || p.ends_with("/telemetry/runs")
+                    || p.ends_with("/telemetry/config") =>
+            {
                 (200, "application/json".into(), b"{\"ok\":true}".to_vec())
             }
             _ => (404, "application/json".into(), b"{}".to_vec()),
@@ -405,6 +409,7 @@ async fn brk_b_full_stack_canonicalization_alpaca_dexter_risk_engine_never_regre
     cited.insert("brk-b.roic_5y_median".to_string(), 14.5);
     let adapter = StaticAdapter {
         decision: AdapterDecision {
+            order_adjustments: Vec::new(),
             orders: vec![OrderIntent {
                 client_order_id: String::new(),
                 symbol: "BRK-B".into(),
@@ -671,7 +676,11 @@ async fn deterministic_trader_loads_full_watchlist_parses_nested_cards_and_pushe
                     .to_string()
                     .into_bytes(),
             ),
-            ("POST", p) if p.ends_with("/telemetry/snapshots") || p.ends_with("/telemetry/runs") => {
+            ("POST", p)
+                if p.ends_with("/telemetry/snapshots")
+                    || p.ends_with("/telemetry/runs")
+                    || p.ends_with("/telemetry/config") =>
+            {
                 (200, "application/json".into(), b"{\"ok\":true}".to_vec())
             }
             _ => (404, "application/json".into(), b"{}".to_vec()),
@@ -935,7 +944,11 @@ async fn alpaca_legacy_ids_and_chronological_realized_pnl_sync_while_excluding_m
                     .to_string()
                     .into_bytes(),
             ),
-            ("POST", p) if p.ends_with("/telemetry/snapshots") || p.ends_with("/telemetry/runs") => {
+            ("POST", p)
+                if p.ends_with("/telemetry/snapshots")
+                    || p.ends_with("/telemetry/runs")
+                    || p.ends_with("/telemetry/config") =>
+            {
                 (200, "application/json".into(), b"{\"ok\":true}".to_vec())
             }
             _ => (404, "application/json".into(), b"{}".to_vec()),
@@ -977,6 +990,7 @@ async fn alpaca_legacy_ids_and_chronological_realized_pnl_sync_while_excluding_m
     // Pure stand-pat adapter with empty cited_metrics (also proves stand-pat baseline grounding!)
     let stand_pat = StaticAdapter {
         decision: AdapterDecision {
+            order_adjustments: Vec::new(),
             orders: vec![],
             run_analysis: AutoTradeRunAnalysisProto::default(),
             ground_truth_snapshot_id: String::new(),
@@ -997,17 +1011,18 @@ async fn alpaca_legacy_ids_and_chronological_realized_pnl_sync_while_excluding_m
     assert!(summary.dexter_report.passed);
     assert!((summary.dexter_report.grounding_score - 1.0).abs() < 1e-9);
 
-    // Verify telemetry order: snapshot -> run -> fills-sync (so delayed fills NEVER starve push_run!)
+    // Verify telemetry order: snapshot -> run -> config -> fills-sync (so delayed fills NEVER starve push_run/push_config!)
     let telemetry_paths: Vec<String> = qv
         .requests()
         .into_iter()
         .filter(|r| r.method == "POST" && r.path.contains("/telemetry/"))
         .map(|r| r.path)
         .collect();
-    assert_eq!(telemetry_paths.len(), 3);
+    assert_eq!(telemetry_paths.len(), 4);
     assert!(telemetry_paths[0].ends_with("/telemetry/snapshots"));
     assert!(telemetry_paths[1].ends_with("/telemetry/runs"));
-    assert!(telemetry_paths[2].ends_with("/telemetry/fills"));
+    assert!(telemetry_paths[2].ends_with("/telemetry/config"));
+    assert!(telemetry_paths[3].ends_with("/telemetry/fills"));
 
     // Verify synced fills excluded manual-user-order-999 and other-agent order!
     let fill_req = qv
@@ -1305,6 +1320,7 @@ async fn trade_gateway_protobuf_end_to_end_and_brk_b_formatting() {
                     approval_threshold_usd: pb_dec(5_000, 0),
                     updated_at_utc: now,
                     require_bracket_on_entry: Some(true),
+                    wash_sale_policy: Some("block".into()),
                 };
                 (200, "application/x-protobuf".into(), prefs.encode_to_vec())
             }
@@ -1468,6 +1484,7 @@ async fn trade_gateway_protobuf_end_to_end_and_brk_b_formatting() {
                 time_in_force: Some("day".into()),
                 limit_price: Some(fd("487")),
                 stop_price: None,
+                stop_limit_price: None,
                 trail: None,
                 client_order_id: Some("qv-12345678-replaced".into()),
             },
@@ -2258,6 +2275,7 @@ async fn two_layer_engine_enforces_common_layer_and_additive_broker_validation()
     // then gets caught additively by broker-layer `validate_order_for_broker` (qty 10 > max 5)!
     let adapter = StaticAdapter {
         decision: AdapterDecision {
+            order_adjustments: Vec::new(),
             orders: vec![OrderIntent {
                 client_order_id: String::new(),
                 symbol: "MSFT".into(),
@@ -2788,6 +2806,7 @@ async fn trade_gateway_multi_cycle_delayed_fill_preserves_ai_rationale_e2e() {
                 }
             }
             Ok(AdapterDecision {
+                order_adjustments: Vec::new(),
                 orders: self.orders.clone(),
                 run_analysis: AutoTradeRunAnalysisProto {
                     schema_version: 1,

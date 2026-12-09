@@ -4,9 +4,10 @@
 //! - `quant-agent` holds ONLY:
 //!   1. `QUANTVIBE_API_KEY` (per-user QuantVibe read-only intel & telemetry key)
 //!   2. `TRADE_GATEWAY_TOKEN` (Bearer token to authenticate to `quantvibe-trade-gateway`)
-//!   3. `AGENT_AI_API_KEY` (user's BYOK AI/LLM API key — used by `openai_compatible` in
-//!      2-container mode or forwarded strictly to an isolated `agent-swarm` / `agent-acp` /
-//!      `agent-codex` sandbox; NEVER sent to QuantVibe Cloud or `quantvibe-trade-gateway`!)
+//!   3. `AGENT_AI_API_KEY` (optional BYOK OpenAI-compatible LLM key — only needed for
+//!      `openai_compatible` in 2-container mode or forwarded strictly to an isolated
+//!      `agent-codex` sandbox; NOT needed for `$0` `deterministic` or OAuth-authenticated
+//!      `agent-acp` sidecars; NEVER sent to QuantVibe Cloud or `quantvibe-trade-gateway`!)
 //!   4. `QUANTVIBE_SWARM_TOKEN` (optional token to authenticate to `agent-swarm` / sidecars)
 //! - Broker API keys (`ALPACA_*`, `APCA_*`, Robinhood, IBKR) belong EXCLUSIVELY
 //!   in `quantvibe-trade-gateway` and are REJECTED here.
@@ -43,7 +44,8 @@ pub enum SecretStoreError {
 
 /// Strictly scoped allowlist of secret keys permitted inside `quant-agent`.
 /// Broker credentials live ONLY in `quantvibe-trade-gateway`; `AGENT_AI_API_KEY`
-/// is used for BYOK LLM inference or forwarded strictly to isolated `agent-swarm` (`agent-acp` / `agent-codex`) sandboxes.
+/// is optional and only needed for BYOK `openai_compatible` or isolated `agent-codex` sandboxes
+/// (not required for `$0` deterministic or OAuth-authenticated `agent-acp` sidecars).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SecretKeyName {
     QuantvibeApiKey,
@@ -73,7 +75,7 @@ impl SecretKeyName {
         match self {
             Self::QuantvibeApiKey => "Optional: QuantVibe Platform Intel & Arena (API Key — not required for standalone local trading)",
             Self::TradeGatewayToken => "Trade API Gateway Token (authenticates to quantvibe-trade-gateway)",
-            Self::AgentAiApiKey => "Agent AI / LLM API Key (BYOK openai_compatible or forwarded strictly to isolated agent-acp / agent-codex sandbox)",
+            Self::AgentAiApiKey => "Agent AI / LLM API Key (optional — only needed for openai_compatible or agent-codex; NOT required for $0 deterministic or OAuth-authenticated agent-acp sidecars)",
             Self::QuantvibeSwarmToken => "Agent Swarm Auth Token (optional auth for agent-swarm orchestrator)",
         }
     }
@@ -82,7 +84,10 @@ impl SecretKeyName {
         let up = raw.trim().to_ascii_uppercase();
         match up.as_str() {
             "QUANTVIBE_API_KEY" => Ok(Self::QuantvibeApiKey),
-            "TRADE_GATEWAY_TOKEN" | "QUANTVIBE_TRADE_GATEWAY_TOKEN" => Ok(Self::TradeGatewayToken),
+            "TRADE_GATEWAY_TOKEN"
+            | "TRADE_GATEWAY_AUTH_TOKEN"
+            | "QUANT_GATEWAY_AUTH_TOKEN"
+            | "QUANTVIBE_TRADE_GATEWAY_TOKEN" => Ok(Self::TradeGatewayToken),
             "AGENT_AI_API_KEY" | "OPENAI_API_KEY" => Ok(Self::AgentAiApiKey),
             "QUANTVIBE_SWARM_TOKEN" | "AGENT_SWARM_TOKEN" => Ok(Self::QuantvibeSwarmToken),
             k if k.starts_with("ALPACA_")
@@ -304,18 +309,24 @@ impl SecretStore {
     }
 }
 
-fn lookup_env_secret(key: SecretKeyName) -> Option<String> {
+fn lookup_env_secret_with<F>(key: SecretKeyName, get_env: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let primary = key.env_name();
     let candidates: &[&str] = match key {
-        SecretKeyName::TradeGatewayToken => {
-            &["TRADE_GATEWAY_TOKEN", "QUANTVIBE_TRADE_GATEWAY_TOKEN"]
-        }
+        SecretKeyName::TradeGatewayToken => &[
+            "TRADE_GATEWAY_TOKEN",
+            "TRADE_GATEWAY_AUTH_TOKEN",
+            "QUANT_GATEWAY_AUTH_TOKEN",
+            "QUANTVIBE_TRADE_GATEWAY_TOKEN",
+        ],
         SecretKeyName::AgentAiApiKey => &["AGENT_AI_API_KEY", "OPENAI_API_KEY"],
         SecretKeyName::QuantvibeSwarmToken => &["QUANTVIBE_SWARM_TOKEN", "AGENT_SWARM_TOKEN"],
         _ => std::slice::from_ref(&primary),
     };
     for &env_key in candidates {
-        if let Ok(v) = std::env::var(env_key) {
+        if let Some(v) = get_env(env_key) {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
@@ -323,6 +334,10 @@ fn lookup_env_secret(key: SecretKeyName) -> Option<String> {
         }
     }
     None
+}
+
+fn lookup_env_secret(key: SecretKeyName) -> Option<String> {
+    lookup_env_secret_with(key, |env_key| std::env::var(env_key).ok())
 }
 
 /// Convenience resolver using the default `0600` secret store + env fallback.
@@ -397,5 +412,48 @@ mod tests {
         // Delete removes from store
         let after = store.delete_secret(SecretKeyName::QuantvibeApiKey).unwrap();
         assert_ne!(after.source, "secret_store");
+    }
+
+    #[test]
+    fn trade_gateway_token_accepts_auth_token_aliases() {
+        assert_eq!(
+            SecretKeyName::parse("TRADE_GATEWAY_AUTH_TOKEN").unwrap(),
+            SecretKeyName::TradeGatewayToken
+        );
+        assert_eq!(
+            SecretKeyName::parse("QUANT_GATEWAY_AUTH_TOKEN").unwrap(),
+            SecretKeyName::TradeGatewayToken
+        );
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert(
+            "QUANT_GATEWAY_AUTH_TOKEN",
+            "quant_gateway_alias_token_123456".to_string(),
+        );
+        assert_eq!(
+            lookup_env_secret_with(SecretKeyName::TradeGatewayToken, |k| env_map.get(k).cloned())
+                .as_deref(),
+            Some("quant_gateway_alias_token_123456")
+        );
+
+        env_map.insert(
+            "TRADE_GATEWAY_AUTH_TOKEN",
+            "trade_gateway_auth_alias_123456".to_string(),
+        );
+        assert_eq!(
+            lookup_env_secret_with(SecretKeyName::TradeGatewayToken, |k| env_map.get(k).cloned())
+                .as_deref(),
+            Some("trade_gateway_auth_alias_123456")
+        );
+
+        env_map.insert(
+            "TRADE_GATEWAY_TOKEN",
+            "primary_trade_gateway_tok_123456".to_string(),
+        );
+        assert_eq!(
+            lookup_env_secret_with(SecretKeyName::TradeGatewayToken, |k| env_map.get(k).cloned())
+                .as_deref(),
+            Some("primary_trade_gateway_tok_123456")
+        );
     }
 }

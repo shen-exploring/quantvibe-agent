@@ -746,10 +746,7 @@ pub fn is_agent_owned_client_order_id(client_order_id: &str, agent_prefix: &str)
         }
     }
     // Legacy QuantVibe auto-trader format: `quantvibe-*`
-    if cid.starts_with("quantvibe-") {
-        return true;
-    }
-    false
+    cid.starts_with("quantvibe-")
 }
 
 /// Sorts fills chronologically (oldest first) and computes exact fixed-point `realized_pnl`
@@ -1336,6 +1333,7 @@ impl Broker for AlpacaBroker {
                     .submitted_at
                     .or(o.created_at)
                     .filter(|s| !s.trim().is_empty()),
+                parent_order_id: None,
             });
         }
         Ok(out)
@@ -1632,6 +1630,78 @@ impl Broker for AlpacaBroker {
         Ok(fills)
     }
 
+    async fn list_fills_for_wash_sale(&self) -> Result<Vec<BrokerFill>, BrokerError> {
+        let raw_orders = self.fetch_paginated_orders("closed", None).await?;
+        let mut fills = Vec::new();
+        for o in raw_orders {
+            let order_id = o.id.trim();
+            if order_id.is_empty() {
+                continue;
+            }
+            let status_lower = o.status.trim().to_ascii_lowercase();
+            if !matches!(
+                status_lower.as_str(),
+                "filled" | "canceled" | "cancelled" | "expired" | "done_for_day"
+            ) {
+                continue;
+            }
+            let filled_qty = parse_alpaca_decimal("order.filled_qty", &o.filled_qty)?;
+            if !filled_qty.is_positive() {
+                continue;
+            }
+            let symbol = canonicalize_symbol(&o.symbol);
+            if symbol.is_empty() {
+                continue;
+            }
+            let Some(side) = parse_alpaca_side(&o.side) else {
+                continue;
+            };
+            let Some(fill_price) = parse_optional_positive_decimal(
+                "order.filled_avg_price",
+                o.filled_avg_price.as_deref(),
+            )?
+            else {
+                continue;
+            };
+            let asset_type = parse_alpaca_asset_type(&o.asset_class);
+            let order_type = parse_alpaca_order_type(&o.order_type);
+            let notional = match filled_qty
+                .checked_mul(fill_price)
+                .and_then(|v| v.checked_mul(asset_type.contract_multiplier()))
+            {
+                Ok(n) if n.is_positive() => n,
+                _ => continue,
+            };
+            let (option_type, strike, expiration) = resolve_option_metadata(&symbol, asset_type);
+            let executed_at_utc = o
+                .filled_at
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| o.updated_at.filter(|s| !s.trim().is_empty()))
+                .or_else(|| o.submitted_at.filter(|s| !s.trim().is_empty()))
+                .or_else(|| o.created_at.filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| Utc::now().to_rfc3339());
+            fills.push(BrokerFill {
+                client_fill_id: format!("alpaca-{order_id}"),
+                broker_order_ref: order_id.to_string(),
+                symbol,
+                asset_type,
+                side,
+                order_type,
+                quantity: filled_qty,
+                fill_price,
+                notional,
+                fee: FixedDecimal::ZERO,
+                realized_pnl: FixedDecimal::ZERO,
+                option_type,
+                strike,
+                expiration,
+                executed_at_utc,
+                rationale: String::new(),
+            });
+        }
+        Ok(fills)
+    }
+
     async fn mark_fills_synced(&self, client_fill_ids: &[String]) {
         if client_fill_ids.is_empty() {
             return;
@@ -1774,6 +1844,7 @@ impl Broker for AlpacaBroker {
             .filter(|c| *c != crate::risk::OrderClass::Simple)
             .map(crate::risk::OrderClass::as_wire_str);
         let alpaca_symbol = to_alpaca_symbol(&order.symbol);
+        let attach_wire_legs = order_class.is_some();
         let req = AlpacaOrderRequest {
             symbol: alpaca_symbol.clone(),
             qty: order.quantity.to_string(),
@@ -1783,13 +1854,21 @@ impl Broker for AlpacaBroker {
             order_class,
             limit_price: order.limit_price.map(|p| p.to_string()),
             stop_price: order.stop_price.map(|p| p.to_string()),
-            take_profit: order.take_profit_price.map(|tp| AlpacaTakeProfitRequest {
-                limit_price: tp.to_string(),
-            }),
-            stop_loss: order.stop_loss_price.map(|sl| AlpacaStopLossRequest {
-                stop_price: sl.to_string(),
-                limit_price: order.stop_loss_limit_price.map(|p| p.to_string()),
-            }),
+            take_profit: if attach_wire_legs {
+                order.take_profit_price.map(|tp| AlpacaTakeProfitRequest {
+                    limit_price: tp.to_string(),
+                })
+            } else {
+                None
+            },
+            stop_loss: if attach_wire_legs {
+                order.stop_loss_price.map(|sl| AlpacaStopLossRequest {
+                    stop_price: sl.to_string(),
+                    limit_price: order.stop_loss_limit_price.map(|p| p.to_string()),
+                })
+            } else {
+                None
+            },
             extended_hours: order.extended_hours.then_some(true),
             client_order_id: order.client_order_id.clone(),
         };
@@ -1941,6 +2020,8 @@ impl Broker for AlpacaBroker {
             supports_short: true,
             supports_fractional: true,
             supports_extended_hours: true,
+            supports_bracket_orders: true,
+            supports_oco_orders: true,
             supports_replace: true,
             max_client_order_id_len: 48,
             dotted_share_class_symbols: true,

@@ -2,9 +2,10 @@
 #
 # Strict Secret & Network Isolation:
 #   1. `quant-agent` (Distroless Rust + localhost Web UI `http://127.0.0.1:8787`):
-#      Holds ONLY per-user `QUANTVIBE_API_KEY`, `TRADE_GATEWAY_TOKEN`, and optional
-#      `AGENT_AI_API_KEY` (BYOK LLM or optional isolated `agent-acp`/`agent-codex` sidecar)
-#      in a write-only `0600` vault. ZERO broker keys!
+#      Holds ONLY optional `QUANTVIBE_API_KEY`, `TRADE_GATEWAY_TOKEN`, optional
+#      `QUANTVIBE_SWARM_TOKEN`, and optional `AGENT_AI_API_KEY` (ONLY needed for
+#      `openai_compatible` BYOK or `agent-codex` — NOT needed for `$0` `deterministic`
+#      or an OAuth-authenticated `agent-acp` sidecar) in a write-only `0600` vault. ZERO broker keys!
 #   2. `quantvibe-trade-gateway` (Distroless Rust, binary Protobuf `:8788`, UI `http://127.0.0.1:8788`):
 #      Holds ONLY broker API keys (write-only `0600` vault) and enforces ALL trade guardrails,
 #      mandatory broker-native GTC brackets on opening equity entries, user trading preferences,
@@ -38,6 +39,10 @@ services:
       QUANTVIBE_ADAPTER: ${QUANTVIBE_ADAPTER:-deterministic}
       QUANTVIBE_INTERVAL_SECONDS: ${QUANTVIBE_INTERVAL_SECONDS:-900}
       QUANTVIBE_REQUIRE_BRACKET_ON_ENTRY: ${QUANTVIBE_REQUIRE_BRACKET_ON_ENTRY:-true}
+      QUANTVIBE_AUTO_PLACE_EXIT_ORDERS: ${QUANTVIBE_AUTO_PLACE_EXIT_ORDERS:-true}
+      QUANTVIBE_WASH_SALE_POLICY: ${QUANTVIBE_WASH_SALE_POLICY:-block}
+      QUANTVIBE_EXIT_MONITOR_INTERVAL_SECS: ${QUANTVIBE_EXIT_MONITOR_INTERVAL_SECS:-60}
+      QUANTVIBE_FILL_CALLBACK_URL: ${QUANTVIBE_FILL_CALLBACK_URL:-http://quant-agent:8787/v1/callbacks/order-filled}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-}
       QUANTVIBE_SWARM_ENDPOINT: ${QUANTVIBE_SWARM_ENDPOINT:-}
@@ -48,11 +53,12 @@ services:
       QUANT_NOTIFY_HUB_BASE_URL: ${QUANT_NOTIFY_HUB_BASE_URL:-}
       QUANT_NOTIFY_HUB_API_KEY: ${QUANT_NOTIFY_HUB_API_KEY:-}
       QUANTVIBE_UI_BIND: ${QUANTVIBE_UI_BIND:-0.0.0.0:8787}
+      QUANTVIBE_UI_ALLOWED_HOST: ${QUANTVIBE_UI_ALLOWED_HOST:-}
       QUANTVIBE_UI_WAIT_FOR_SETUP: ${QUANTVIBE_UI_WAIT_FOR_SETUP:-1}
       QUANTVIBE_STATE_DIR: /var/lib/quant-agent
     ports:
-      # Strictly loopback-only exposure on host machine
-      - "127.0.0.1:8787:8787"
+      # Defaults to 127.0.0.1; on a NAS set QUANTVIBE_UI_BIND_HOST=<NAS_LAN_IP> and QUANTVIBE_UI_ALLOWED_HOST=<NAS_LAN_IP> in .env
+      - "${QUANTVIBE_UI_BIND_HOST:-127.0.0.1}:8787:8787"
     volumes:
       - ./agent_config.txtpb:/etc/quant-agent/agent_config.txtpb:ro
       - quant_agent_state:/var/lib/quant-agent
@@ -86,7 +92,10 @@ services:
       QUANT_GATEWAY_ENVIRONMENT: ${QUANT_GATEWAY_ENVIRONMENT:-paper}
       QUANT_GATEWAY_DEFAULT_PLUGIN: ${QUANT_GATEWAY_DEFAULT_PLUGIN:-alpaca}
       QUANT_GATEWAY_REQUIRE_BRACKET_ON_ENTRY: ${QUANT_GATEWAY_REQUIRE_BRACKET_ON_ENTRY:-true}
+      QUANT_GATEWAY_WASH_SALE_POLICY: ${QUANT_GATEWAY_WASH_SALE_POLICY:-block}
       QUANT_GATEWAY_ALLOW_OPTIONS: ${QUANT_GATEWAY_ALLOW_OPTIONS:-true}
+      QUANT_GATEWAY_FILL_CALLBACK_URL: ${QUANT_GATEWAY_FILL_CALLBACK_URL:-http://quant-agent:8787/v1/callbacks/order-filled}
+      QUANT_GATEWAY_FILL_POLL_INTERVAL_SECS: ${QUANT_GATEWAY_FILL_POLL_INTERVAL_SECS:-10}
       QUANT_GATEWAY_VAULT_DIR: /var/lib/quantvibe-gateway/vault
       # REQUIRED (>= 16 chars for non-loopback container networking): set TRADE_GATEWAY_TOKEN in .env
       # (or .env.gateway) and save the matching token in quant-agent's write-only UI vault.
@@ -96,7 +105,8 @@ services:
       QUANT_NOTIFY_HUB_BASE_URL: ${QUANT_NOTIFY_HUB_BASE_URL:-}
       QUANT_NOTIFY_HUB_API_KEY: ${QUANT_NOTIFY_HUB_API_KEY:-}
     ports:
-      - "127.0.0.1:8788:8788"
+      # Defaults to 127.0.0.1; on a NAS set QUANTVIBE_GATEWAY_BIND_HOST=<NAS_LAN_IP> in .env
+      - "${QUANTVIBE_GATEWAY_BIND_HOST:-127.0.0.1}:8788:8788"
     volumes:
       - quant_gateway_state:/var/lib/quantvibe-gateway
     networks:

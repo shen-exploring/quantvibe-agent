@@ -266,14 +266,17 @@ fn stage_a_enforces_mandatory_gtc_bracket_on_entry_geometry_collars_options_and_
         evaluate_order_batch_with_context(&policy, &snap, &spots, vec![close_sell], &ks_ctx);
     assert_eq!(e_close.approved.len(), 1, "rejected: {:?}", e_close.rejected);
 
-    // 10. Defined-risk LONG option (simple, DAY, >= 1 DTE) -> ALLOWED without bracket;
-    //     SHORT option -> BLOCKED (`SHORT_OPTIONS_DISALLOWED`);
-    //     Bracket on option -> REJECTED (`OPTION_BRACKET_UNSUPPORTED`)!
+    // 10. Defined-risk LONG option (simple, DAY, >= 1 DTE):
+    //     - Without `take_profit_price` under default `auto_place_exit_orders=true` -> REJECTED (`REQUIRE_EXIT_TARGET_ON_ENTRY`)!
+    //     - WITH `take_profit_price` (> limit_price) -> ALLOWED without bracket!
+    //     - With `auto_place_exit_orders=false` -> ALLOWED without `take_profit_price`!
+    //     - SHORT option -> BLOCKED (`SHORT_OPTIONS_DISALLOWED`);
+    //     - Bracket on option -> REJECTED (`OPTION_BRACKET_UNSUPPORTED`)!
     let opt_ctx = RiskEvalContext {
         now_utc: Utc.with_ymd_and_hms(2026, 6, 1, 14, 30, 0).unwrap(),
         ..Default::default()
     };
-    let long_opt = OrderIntent {
+    let long_opt_no_target = OrderIntent {
         client_order_id: "qv-opt-long".into(),
         symbol: "NVDA261218C00140000".into(),
         asset_type: AssetType::Option,
@@ -294,9 +297,32 @@ fn stage_a_enforces_mandatory_gtc_bracket_on_entry_geometry_collars_options_and_
         stop_loss_limit_price: None,
         rationale: "defined-risk long call".into(),
     };
+    let e_opt_missing_tp = evaluate_order_batch_with_context(
+        &policy,
+        &snap,
+        &spots,
+        vec![long_opt_no_target.clone()],
+        &opt_ctx,
+    );
+    assert_eq!(e_opt_missing_tp.rejected.len(), 1);
+    assert_eq!(e_opt_missing_tp.rejected[0].code, "REQUIRE_EXIT_TARGET_ON_ENTRY");
+
+    let mut long_opt = long_opt_no_target.clone();
+    long_opt.take_profit_price = Some(fd("9.50"));
     let e_opt =
         evaluate_order_batch_with_context(&policy, &snap, &spots, vec![long_opt.clone()], &opt_ctx);
     assert_eq!(e_opt.approved.len(), 1, "rejected: {:?}", e_opt.rejected);
+
+    let mut opt_out_auto_exit_policy = policy.clone();
+    opt_out_auto_exit_policy.auto_place_exit_orders = false;
+    let e_opt_no_auto = evaluate_order_batch_with_context(
+        &opt_out_auto_exit_policy,
+        &snap,
+        &spots,
+        vec![long_opt_no_target],
+        &opt_ctx,
+    );
+    assert_eq!(e_opt_no_auto.approved.len(), 1, "rejected: {:?}", e_opt_no_auto.rejected);
 
     let mut short_opt = long_opt.clone();
     short_opt.side = OrderSide::Sell;
@@ -360,6 +386,10 @@ fn prompt_contract_and_parser_support_bracket_fields_and_nested_alpaca_syntax() 
         market_session: None,
         permission_summary: None,
         permission_feedback: vec![],
+        unprotected_holdings: vec![],
+        wash_sale_cooldowns: vec![],
+        watched_symbols: vec![],
+        option_chains: BTreeMap::new(),
     };
 
     // Nested Alpaca syntax (`take_profit: {"limit_price": ...}`) auto-infers Bracket + GTC
@@ -549,6 +579,7 @@ impl DecisionAdapter for StandaloneBracketAdapter {
         let mut cited = BTreeMap::new();
         cited.insert("NVDA.spot_price".to_string(), spot_f64);
         Ok(AdapterDecision {
+            order_adjustments: Vec::new(),
             orders: vec![OrderIntent {
                 client_order_id: "standalone-nvda-1".into(),
                 symbol: "NVDA".into(),

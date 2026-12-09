@@ -389,6 +389,12 @@ fn merge_risk_overrides(dst: &mut RiskOverrides, src: &RiskOverrides) {
     if src.require_bracket_on_entry.is_some() {
         dst.require_bracket_on_entry = src.require_bracket_on_entry;
     }
+    if src.auto_place_exit_orders.is_some() {
+        dst.auto_place_exit_orders = src.auto_place_exit_orders;
+    }
+    if src.wash_sale_policy.is_some() {
+        dst.wash_sale_policy = src.wash_sale_policy;
+    }
     if src.allow_off_hours_paper_orders.is_some() {
         dst.allow_off_hours_paper_orders = src.allow_off_hours_paper_orders;
     }

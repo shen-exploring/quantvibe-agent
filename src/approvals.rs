@@ -3,6 +3,7 @@ use crate::broker::{AssetSpec, Broker, BrokerError, OrderSubmission};
 use crate::config::{AgentConfig, ExecutionEnv};
 use crate::decimal::FixedDecimal;
 use crate::dlp::{mask_sensitive_for_persistence, redact_secrets, scan_json, DlpScanMode};
+use crate::exit_manager::{ExitOrderManager, OrderFillCallbackEvent};
 use crate::permission::{
     build_order_permission_input, build_sector_by_symbol, evaluate_permission,
     extract_market_regime_and_vix, extract_symbol_sector_industry,
@@ -12,12 +13,12 @@ use crate::permission::{
 };
 use crate::quantvibe_client::{is_loopback_host, QuantVibeClient};
 use crate::risk::{
-    compute_order_exposure_notional, evaluate_order_batch_with_context, OrderIntent,
-    RiskEvalContext, RiskPolicy,
+    compute_order_exposure_notional, evaluate_order_batch_with_context, AssetType, OrderClass,
+    OrderIntent, OrderSide, RiskEvalContext, RiskPolicy,
 };
 use crate::state::{
-    acquire_exclusive_lock, atomic_write_json_0600, read_json_or_default, PendingOrderRecord,
-    RuntimeStateStore, STATE_LOCK_TIMEOUT,
+    acquire_exclusive_lock, atomic_write_json_0600, read_json_or_default, PendingExitPlan,
+    PendingExitPlanStatus, PendingOrderRecord, RuntimeStateStore, STATE_LOCK_TIMEOUT,
 };
 use crate::symbols::{canonicalize_symbol, symbols_equal};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -783,6 +784,25 @@ impl ApprovalQueue {
         };
         let agent_prefix = crate::engine::agent_order_id_prefix(&rec.agent_id);
         let kill_switch_active = crate::engine::is_kill_switch_active(config);
+        let broker_caps = broker.fetch_active_capabilities().await;
+        let state_store_ws = RuntimeStateStore::from_config(config);
+        let (ws_state, _) = state_store_ws.load_or_quarantine();
+        let ws_fills = broker.list_fills_for_wash_sale().await.unwrap_or_default();
+        let mut wash_sale_cooldowns = crate::wash_sale::reconstruct_wash_sale_cooldowns(
+            &ws_fills,
+            &ws_state.wash_sale_losses,
+            now_utc,
+        );
+        if let Some(gw_cooldowns) = broker.fetch_gateway_wash_sale_cooldowns().await {
+            for c in gw_cooldowns {
+                if !wash_sale_cooldowns
+                    .iter()
+                    .any(|ex| ex.symbol == c.symbol && ex.underlying == c.underlying)
+                {
+                    wash_sale_cooldowns.push(c);
+                }
+            }
+        }
         let risk_ctx = RiskEvalContext {
             now_utc,
             open_orders: &open_orders,
@@ -799,6 +819,8 @@ impl ApprovalQueue {
                 config.effective_schedule_mode(),
                 Some(&clock),
             ),
+            broker_supports_bracket_orders: broker_caps.supports_bracket_orders,
+            wash_sale_cooldowns: &wash_sale_cooldowns,
         };
 
         let eval = evaluate_order_batch_with_context(
@@ -914,6 +936,7 @@ impl ApprovalQueue {
                 // P&L without a TOCTOU race against a concurrent cycle.
                 if !broker_ref.trim().is_empty() {
                     let state_store = RuntimeStateStore::from_config(config);
+                    let now_iso = Utc::now().to_rfc3339();
                     let pending_rec = PendingOrderRecord {
                         client_order_id: approved_order.client_order_id.clone(),
                         symbol: approved_order.symbol.clone(),
@@ -921,21 +944,109 @@ impl ApprovalQueue {
                         intent_commit_id: String::new(),
                         intent_reveal_nonce: String::new(),
                         close_avg_cost,
-                        created_at_utc: Utc::now().to_rfc3339(),
+                        created_at_utc: now_iso.clone(),
                         streak_applied: false,
                         rationale,
                         run_id: rec.intent_id.clone(),
                         completed: false,
                     };
+                    let is_opening_buy = approved_order.side == OrderSide::Buy
+                        && risk_effect != PermissionRiskEffect::RiskReducing;
+                    let has_explicit_exit_plan = approved_order.take_profit_price.is_some()
+                        || approved_order.stop_loss_price.is_some();
+                    let bracket_native = approved_order.order_class == Some(OrderClass::Bracket);
+                    let instant_fill_opt = match &sub {
+                        OrderSubmission::Filled(f) => Some((
+                            f.client_fill_id.clone(),
+                            f.quantity,
+                            f.fill_price,
+                            f.executed_at_utc.clone(),
+                        )),
+                        OrderSubmission::Pending { .. } => None,
+                    };
+                    let exit_plan_opt = if is_opening_buy && has_explicit_exit_plan {
+                        Some(PendingExitPlan {
+                            entry_order_id: broker_ref.clone(),
+                            client_order_id: approved_order.client_order_id.clone(),
+                            symbol: canonicalize_symbol(&approved_order.symbol),
+                            asset_type: approved_order.asset_type,
+                            side: approved_order.side,
+                            qty: instant_fill_opt
+                                .as_ref()
+                                .map(|(_, q, _, _)| *q)
+                                .unwrap_or(approved_order.quantity),
+                            entry_price: instant_fill_opt
+                                .as_ref()
+                                .map(|(_, _, px, _)| *px)
+                                .or(approved_order.limit_price)
+                                .or(Some(live_spot)),
+                            take_profit_price: approved_order.take_profit_price,
+                            stop_loss_price: approved_order.stop_loss_price,
+                            stop_loss_limit_price: approved_order.stop_loss_limit_price,
+                            bracket_attached_natively: bracket_native,
+                            exit_order_ids: Vec::new(),
+                            status: if bracket_native && instant_fill_opt.is_some() {
+                                PendingExitPlanStatus::ProtectedByNativeBracket
+                            } else {
+                                PendingExitPlanStatus::AwaitingEntryFill
+                            },
+                            created_at_utc: now_iso.clone(),
+                            updated_at_utc: now_iso,
+                        })
+                    } else {
+                        None
+                    };
                     if let Err(err) = state_store.update(|rt_state| {
                         rt_state.record_pending_order(&broker_ref, pending_rec);
+                        if let Some(plan) = exit_plan_opt {
+                            rt_state.record_pending_exit_plan(plan);
+                        }
                     }) {
                         tracing::warn!(
                             intent_id = %intent_id,
                             broker_order_ref = %broker_ref,
                             error = %err,
-                            "failed to record approved order rationale in runtime state"
+                            "failed to record approved order rationale / exit plan in runtime state"
                         );
+                    }
+                    if let Some((fill_id, fill_qty, fill_px, fill_at)) = instant_fill_opt {
+                        if is_opening_buy
+                            && has_explicit_exit_plan
+                            && !bracket_native
+                            && risk_policy.auto_place_exit_orders
+                        {
+                            let instant_ev = OrderFillCallbackEvent {
+                                fill_id,
+                                order_id: broker_ref.clone(),
+                                client_order_id: approved_order.client_order_id.clone(),
+                                parent_order_id: None,
+                                plugin_id: broker.name().to_string(),
+                                symbol: canonicalize_symbol(&approved_order.symbol),
+                                asset_type: match approved_order.asset_type {
+                                    AssetType::Option => "option".to_string(),
+                                    _ => "equity".to_string(),
+                                },
+                                side: "buy".to_string(),
+                                filled_qty: fill_qty.to_string(),
+                                filled_avg_price: fill_px.to_string(),
+                                order_status: "filled".to_string(),
+                                order_class: approved_order
+                                    .order_class
+                                    .unwrap_or_default()
+                                    .as_wire_str()
+                                    .to_string(),
+                                has_active_child_legs: false,
+                                armed_exit_order_ids: Vec::new(),
+                                occurred_at_utc: fill_at,
+                            };
+                            let _ = ExitOrderManager::on_entry_fill(
+                                broker,
+                                &state_store,
+                                risk_policy,
+                                &instant_ev,
+                            )
+                            .await;
+                        }
                     }
                 }
                 let note = format!("Submitted to broker at live spot {live_spot}");

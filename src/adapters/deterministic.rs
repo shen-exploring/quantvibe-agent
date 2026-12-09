@@ -75,26 +75,39 @@ fn parse_card(raw_card: &Value, default_model: &str) -> ParsedDeskCard {
         .unwrap_or_else(|| "HOLD".to_string())
         .to_ascii_uppercase();
 
+    let plan_obj = card.get("plan").filter(|v| v.is_object());
     // P1-6: Disambiguate `*_pct` percentage keys (`1.0` == 1% == `0.01`, `15.0` == 15% == `0.15`,
     // while sub-1 decimals like `0.06` remain 6% fractional weights) vs `target_weight` fraction (`0.0..=1.0`).
-    let target_weight_ratio = parse_target_weight_ratio(card);
+    let target_weight_ratio = parse_target_weight_ratio(card)
+        .or_else(|| plan_obj.and_then(parse_target_weight_ratio));
 
     let limit_price = f64_field(card, &["limit_price", "entry_price", "entry_limit"])
+        .or_else(|| {
+            plan_obj.and_then(|p| f64_field(p, &["entry_limit", "limit_price", "entry_price"]))
+        })
         .and_then(|v| FixedDecimal::from_f64_checked(v).ok())
         .filter(|d| d.is_positive());
 
     let target_price = f64_field(card, &["target_price", "fair_value", "intrinsic_value"])
+        .or_else(|| {
+            plan_obj.and_then(|p| f64_field(p, &["first_target", "target_price", "backstop_target"]))
+        })
         .unwrap_or(0.0);
-    let stop_price = f64_field(card, &["stop_price", "stop_loss"]).unwrap_or(0.0);
+    let stop_price = f64_field(card, &["stop_price", "stop_loss"])
+        .or_else(|| plan_obj.and_then(|p| f64_field(p, &["stop", "stop_price", "stop_loss"])))
+        .unwrap_or(0.0);
     let conviction = string_field(card, &["conviction", "grade", "tier"])
         .unwrap_or_else(|| "MEDIUM".to_string());
     let sentiment = string_field(card, &["sentiment"]).unwrap_or_else(|| match action.as_str() {
-        "BUY" | "ADD" | "ENTER" | "LONG" => "BULLISH".to_string(),
+        "BUY" | "ADD" | "ENTER" | "LONG" | "CORE" => "BULLISH".to_string(),
         "SELL" | "TRIM" | "EXIT" | "REDUCE" => "BEARISH".to_string(),
         _ => "NEUTRAL".to_string(),
     });
-    let rationale = string_field(card, &["rationale", "summary", "reason", "decision_reason"])
-        .unwrap_or_else(|| format!("{model} deterministic evaluation returned {action}."));
+    let rationale = string_field(
+        card,
+        &["rationale", "summary", "reason", "decision_reason", "headline", "verdict_label"],
+    )
+    .unwrap_or_else(|| format!("{model} deterministic evaluation returned {action}."));
     let bull_case = string_field(card, &["bull_case", "thesis"])
         .unwrap_or_else(|| format!("{model} quantitative screening checks."));
     let bear_case = string_field(card, &["bear_case", "risks"])
@@ -133,7 +146,12 @@ fn parse_card(raw_card: &Value, default_model: &str) -> ParsedDeskCard {
 }
 
 fn parse_target_weight_ratio(card: &Value) -> Option<FixedDecimal> {
-    for &key in &["target_weight_pct", "recommended_weight_pct", "allocation_pct"] {
+    for &key in &[
+        "target_weight_pct",
+        "recommended_weight_pct",
+        "allocation_pct",
+        "position_weight_pct",
+    ] {
         if let Some(raw) = f64_field(card, &[key]) {
             if !raw.is_finite() || raw < 0.0 {
                 return None;
@@ -209,7 +227,9 @@ impl DecisionAdapter for DeterministicAdapter {
         }
 
         let equity_nav = ctx.account.equity_nav;
-        let mut remaining_cash = ctx.account.cash;
+        let mut remaining_cash = ctx
+            .effective_buy_funds_summary()
+            .effective_available_buy_funds;
         let min_trade_notional = FixedDecimal::ONE;
 
         let mut symbols_to_review: Vec<String> = Vec::new();
@@ -291,6 +311,49 @@ impl DecisionAdapter for DeterministicAdapter {
                     }
                 }
             }
+            if ctx.risk_policy.allow_options {
+                if let Some(chain) = ctx.option_chains.get(sym) {
+                    if !chain.is_empty() {
+                        let count = chain.calls.len() + chain.puts.len();
+                        key_metrics.push(AutoTradeInvestmentMetricProto {
+                            label: "hydrated_options_count".to_string(),
+                            value: count.to_string(),
+                        });
+                        if let Some(call) = chain.calls.first() {
+                            key_metrics.push(AutoTradeInvestmentMetricProto {
+                                label: "hydrated_call".to_string(),
+                                value: format!(
+                                    "{} K={:.2} exp={} ({}d) mark=${:.2}",
+                                    call.occ_symbol,
+                                    call.strike,
+                                    call.expiration,
+                                    call.dte,
+                                    call.mark
+                                ),
+                            });
+                            if call.mark.is_finite() && call.mark > 0.0 {
+                                cited_metrics.insert(format!("{}.mark", call.occ_symbol), call.mark);
+                            }
+                        }
+                        if let Some(put) = chain.puts.first() {
+                            key_metrics.push(AutoTradeInvestmentMetricProto {
+                                label: "hydrated_put".to_string(),
+                                value: format!(
+                                    "{} K={:.2} exp={} ({}d) mark=${:.2}",
+                                    put.occ_symbol,
+                                    put.strike,
+                                    put.expiration,
+                                    put.dte,
+                                    put.mark
+                                ),
+                            });
+                            if put.mark.is_finite() && put.mark > 0.0 {
+                                cited_metrics.insert(format!("{}.mark", put.occ_symbol), put.mark);
+                            }
+                        }
+                    }
+                }
+            }
 
             let spot_opt = spots.get(sym).copied();
             let held_qty = held_qty_by_symbol
@@ -362,7 +425,7 @@ impl DecisionAdapter for DeterministicAdapter {
                 );
             } else {
                 match card.action.as_str() {
-                    "BUY" | "ADD" | "ENTER" | "LONG" => {
+                    "BUY" | "ADD" | "ENTER" | "LONG" | "CORE" => {
                         if ctx.risk_policy.require_bracket_on_entry && use_extended_hours {
                             decision_reason = format!(
                                 "Extended-hours opening equity entries are blocked while require_bracket_on_entry=true (native brackets require Regular hours); standing pat on {sym}."
@@ -694,6 +757,7 @@ impl DecisionAdapter for DeterministicAdapter {
 
         Ok(AdapterDecision {
             orders,
+            order_adjustments: Vec::new(),
             run_analysis,
             cited_metrics,
             ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
@@ -740,6 +804,7 @@ mod tests {
                 numeric_ground_truth: gt_metrics,
                 decision_card_json: String::new(),
                 expires_at_utc: "2026-01-01T16:00:00Z".to_string(),
+                hydrated_options: Vec::new(),
             },
         );
 
@@ -787,6 +852,10 @@ mod tests {
             market_session: None,
             permission_summary: None,
             permission_feedback: Vec::new(),
+            unprotected_holdings: Vec::new(),
+            wash_sale_cooldowns: Vec::new(),
+            watched_symbols: Vec::new(),
+            option_chains: BTreeMap::new(),
         }
     }
 
@@ -901,6 +970,7 @@ mod tests {
                 numeric_ground_truth: BTreeMap::new(),
                 decision_card_json: String::new(),
                 expires_at_utc: (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                hydrated_options: Vec::new(),
             },
         );
         let d_buy = DeterministicAdapter::new().decide(&ctx).await.unwrap();
@@ -1007,5 +1077,47 @@ mod tests {
         ctx.market_session.as_mut().unwrap().session_phase = "closed".to_string();
         let d_closed = DeterministicAdapter::new().decide(&ctx).await.unwrap();
         assert!(d_closed.orders.is_empty());
+    }
+
+    #[tokio::test]
+    async fn deterministic_adapter_supports_vos1_core_and_tos1_nested_plan_cards() {
+        // 1. TOS-1 raw TacticalCard shape with nested plan.{entry_limit, stop, first_target, position_weight_pct}
+        let tos_card = json!({
+            "kind": "tactical",
+            "verdict": "ENTER",
+            "headline": "Enter NVDA breakout above pivot.",
+            "plan": {
+                "entry_limit": 100.0,
+                "stop": 93.0,
+                "first_target": 114.0,
+                "position_weight_pct": 12.0
+            }
+        });
+        let ctx_tos = make_ctx("system-tactical-core", tos_card, None);
+        let dec_tos = DeterministicAdapter::new().decide(&ctx_tos).await.unwrap();
+        assert_eq!(dec_tos.orders.len(), 1);
+        assert_eq!(dec_tos.orders[0].order_class, Some(OrderClass::Bracket));
+        assert_eq!(
+            dec_tos.orders[0].take_profit_price,
+            Some(FixedDecimal::from_str_exact("114.00").unwrap())
+        );
+        assert_eq!(
+            dec_tos.orders[0].stop_loss_price,
+            Some(FixedDecimal::from_str_exact("93.00").unwrap())
+        );
+
+        // 2. VOS-1 CORE verdict (benchmark allocation when require_bracket_on_entry=false)
+        let vos_core = json!({
+            "model": "VOS-1",
+            "verdict": "CORE",
+            "target_weight_pct": 15.0,
+            "limit_price": 100.0,
+            "rationale": "Benchmark core allocation."
+        });
+        let mut ctx_core = make_ctx("system-value-core-quant", vos_core, None);
+        ctx_core.risk_policy.require_bracket_on_entry = false;
+        let dec_core = DeterministicAdapter::new().decide(&ctx_core).await.unwrap();
+        assert_eq!(dec_core.orders.len(), 1);
+        assert_eq!(dec_core.orders[0].side, OrderSide::Buy);
     }
 }

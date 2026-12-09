@@ -15,6 +15,7 @@
 use crate::adapters::build_capital_deployment;
 use crate::approvals::{ApprovalQueue, PendingApprovalStatus};
 use crate::broker::gateway::TradeGatewayBroker;
+use crate::broker::Broker;
 use crate::config::{
     AdapterKind, AgentConfig, BrokerKind, ExecutionEnv, RiskOverrides, UploadPolicy,
     FORBIDDEN_SECRET_FIELDS,
@@ -22,16 +23,18 @@ use crate::config::{
 use crate::dlp::redact_secrets;
 use crate::engine::{
     build_adapter_from_config_with_secrets, build_broker_from_config_with_secrets,
-    is_kill_switch_active, resolve_template, run_once_cycle, CycleOptions,
+    build_config_sync_request, is_kill_switch_active, resolve_template, run_once_cycle,
+    CycleOptions,
 };
+use crate::exit_manager::{handle_order_filled_http_request, FillCallbackHandlerContext};
 use crate::permission::{
     infer_us_market_session_with_mode, resolve_effective_schedule_mode, MarketSession, ScheduleMode,
     TurboModeKind,
 };
-use crate::quantvibe_client::QuantVibeClient;
+use crate::quantvibe_client::{is_loopback_host, QuantVibeClient};
 use crate::risk::RiskPolicy;
 use crate::secrets::{SecretKeyName, SecretStore};
-use crate::state::candidate_sentinel_paths;
+use crate::state::{candidate_sentinel_paths, RuntimeStateStore};
 use crate::symbols::canonicalize_symbol;
 use crate::templates::{get_bundled_template, list_bundled_templates};
 use crate::ui_config::{
@@ -88,6 +91,14 @@ impl Default for UiRuntimeStatus {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct UiCloudConfigSyncStatus {
+    pub last_synced_at_utc: Option<String>,
+    pub last_config_sha256: Option<String>,
+    pub last_source: Option<String>,
+    pub last_error: Option<String>,
+}
+
 pub struct UiControlState {
     pub base_config: AgentConfig,
     pub ui_bind_display: String,
@@ -99,7 +110,8 @@ pub struct UiControlState {
     pub history_store: UiHistoryStore,
     pub approval_queue: ApprovalQueue,
     pub runtime_status: RwLock<UiRuntimeStatus>,
-    pub run_now_notify: Notify,
+    pub cloud_config_sync: RwLock<UiCloudConfigSyncStatus>,
+    pub run_now_notify: Arc<Notify>,
     pub config_changed_notify: Notify,
     /// Optional opt-in remote hostname (e.g. `trader.example.com`) allowed in addition to
     /// localhost when fronted by an authenticated SSO reverse proxy. `None` enforces strict
@@ -189,7 +201,8 @@ impl UiControlState {
             history_store,
             approval_queue,
             runtime_status: RwLock::new(UiRuntimeStatus::default()),
-            run_now_notify: Notify::new(),
+            cloud_config_sync: RwLock::new(UiCloudConfigSyncStatus::default()),
+            run_now_notify: Arc::new(Notify::new()),
             config_changed_notify: Notify::new(),
             allowed_host,
             trusted_email,
@@ -221,7 +234,8 @@ impl UiControlState {
             history_store,
             approval_queue,
             runtime_status: RwLock::new(UiRuntimeStatus::default()),
-            run_now_notify: Notify::new(),
+            cloud_config_sync: RwLock::new(UiCloudConfigSyncStatus::default()),
+            run_now_notify: Arc::new(Notify::new()),
             config_changed_notify: Notify::new(),
             allowed_host: None,
             trusted_email: None,
@@ -373,6 +387,42 @@ fn is_allowed_host_header(raw_host: &str, allowed_host: Option<&str>) -> bool {
     strip_host_port(raw_host).eq_ignore_ascii_case(strip_host_port(expected))
 }
 
+fn is_private_lan_host(raw_host: &str) -> bool {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                let oct = v4.octets();
+                // RFC1918 private LAN (10/8, 172.16/12, 192.168/16) or Tailscale/CGNAT (100.64/10).
+                // Explicitly excludes link-local/IMDS (169.254.0.0/16) and public IPs.
+                v4.is_private() || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
+            }
+            std::net::IpAddr::V6(v6) => {
+                // RFC4193 Unique Local Address (fc00::/7).
+                (v6.segments()[0] & 0xfe00) == 0xfc00
+            }
+        };
+    }
+    let lower = bare.to_ascii_lowercase();
+    if let Some(stem) = lower.strip_suffix(".local") {
+        !stem.is_empty()
+            && !stem.starts_with('-')
+            && !stem.ends_with('-')
+            && stem
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    } else {
+        false
+    }
+}
+
 fn is_same_allowed_origin(raw_origin: &str, raw_host: &str, allowed_host: Option<&str>) -> bool {
     if is_same_loopback_origin(raw_origin, raw_host) {
         return true;
@@ -384,20 +434,34 @@ fn is_same_allowed_origin(raw_origin: &str, raw_host: &str, allowed_host: Option
     let Ok(parsed) = Url::parse(trimmed) else {
         return false;
     };
-    if parsed.scheme() != "https" {
+    let expected_host = strip_host_port(expected);
+    let scheme = parsed.scheme();
+    let allow_http_lan = scheme == "http" && is_private_lan_host(expected_host);
+    if scheme != "https" && !allow_http_lan {
         return false;
     }
     let Some(origin_host) = parsed.host_str() else {
         return false;
     };
-    let expected_host = strip_host_port(expected);
-    if !origin_host.eq_ignore_ascii_case(expected_host) {
+    let origin_host_clean = origin_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(origin_host);
+    let expected_host_clean = expected_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(expected_host);
+    if !origin_host_clean.eq_ignore_ascii_case(expected_host_clean) {
         return false;
     }
     let host_norm = raw_host.trim().to_ascii_lowercase();
     let origin_norm = trimmed.trim_end_matches('/').to_ascii_lowercase();
-    origin_norm == format!("https://{host_norm}")
-        || origin_norm == format!("https://{}", expected_host.to_ascii_lowercase())
+    if scheme == "https" {
+        origin_norm == format!("https://{host_norm}")
+            || origin_norm == format!("https://{}", expected_host.to_ascii_lowercase())
+    } else {
+        origin_norm == format!("http://{host_norm}")
+    }
 }
 
 fn check_host_header(
@@ -604,10 +668,52 @@ fn json_error(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
     )
 }
 
+async fn handle_order_filled_callback_via_ui(
+    req: Request<Incoming>,
+    ctl: Arc<UiControlState>,
+) -> Response<Full<Bytes>> {
+    let (cfg, _) = ctl.effective_config_and_overrides();
+    let opts = CycleOptions {
+        dry_run: false,
+        no_telemetry: ctl.no_telemetry,
+        allow_live: ctl.allow_live,
+    };
+    let broker_box =
+        match build_broker_from_config_with_secrets(&cfg, opts, &ctl.secret_store) {
+            Ok(b) => b,
+            Err(err) => {
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &format!("broker unavailable for fill callback: {err}"),
+                );
+            }
+        };
+    let broker: Arc<dyn Broker> = Arc::from(broker_box);
+    let tpl_profile = get_bundled_template(&cfg.normalized_template_slug())
+        .map(|t| t.risk_profile)
+        .unwrap_or_default();
+    let policy = RiskPolicy::from_template_and_overrides(&tpl_profile, &cfg.risk_overrides)
+        .unwrap_or_default();
+    let handler_ctx = Arc::new(FillCallbackHandlerContext {
+        broker,
+        state_store: RuntimeStateStore::from_config(&cfg),
+        policy,
+        secret_store: ctl.secret_store.clone(),
+        priority_review_notify: Some(Arc::clone(&ctl.run_now_notify)),
+    });
+    handle_order_filled_http_request(req, handler_ctx).await
+}
+
 async fn handle_request(
     req: Request<Incoming>,
     ctl: Arc<UiControlState>,
 ) -> Response<Full<Bytes>> {
+    // Programmatic HMAC-SHA256 authenticated fill callback from `quantvibe-trade-gateway`:
+    // bypasses browser Host/SSO/CSRF checks and enforces strict X-Gateway-Timestamp (<=300s)
+    // + constant-time HMAC-SHA256 X-Gateway-Signature authentication fail-closed!
+    if req.method() == Method::POST && req.uri().path() == "/v1/callbacks/order-filled" {
+        return handle_order_filled_callback_via_ui(req, ctl).await;
+    }
     if let Err(resp) = check_host_header(&req, &ctl) {
         return resp;
     }
@@ -648,6 +754,12 @@ async fn handle_request(
             "no-cache",
             Bytes::from_static(APP_JS.as_bytes()),
         ),
+        (Method::GET, "/favicon.ico") => with_security_headers(
+            StatusCode::NO_CONTENT,
+            "image/x-icon",
+            "public, max-age=86400",
+            Bytes::new(),
+        ),
         (Method::GET, "/api/health") => json_ok(&json!({
             "status": "ok",
             "service": "quant-agent-ui",
@@ -664,6 +776,7 @@ async fn handle_request(
             handle_delete_secret(raw_key, ctl).await
         }
         (Method::GET, "/api/state") => handle_get_state(ctl).await,
+        (Method::GET, "/api/status") => handle_get_status(ctl).await,
         (Method::GET, "/api/gateway/governance") => handle_get_gateway_governance(ctl).await,
         (Method::PUT, "/api/gateway/preferences") => handle_put_gateway_preferences(req, ctl).await,
         (Method::POST, p) if p.starts_with("/api/gateway/approvals/") && p.ends_with("/approve") => {
@@ -683,6 +796,7 @@ async fn handle_request(
         (Method::POST, "/api/control/resume") => handle_pause_toggle(false, ctl).await,
         (Method::POST, "/api/control/kill-switch") => handle_kill_switch(req, ctl).await,
         (Method::POST, "/api/control/run-now") => handle_run_now(ctl).await,
+        (Method::POST, "/api/control/sync-config") => handle_sync_config_now(ctl).await,
         (Method::POST, "/api/control/test-notification") => {
             handle_test_notification(req, ctl).await
         }
@@ -839,6 +953,12 @@ async fn handle_get_state(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
             if let Some(req_bracket) = cfg.risk_overrides.require_bracket_on_entry {
                 rp.require_bracket_on_entry = req_bracket;
             }
+            if let Some(auto_exit) = cfg.risk_overrides.auto_place_exit_orders {
+                rp.auto_place_exit_orders = auto_exit;
+            }
+            if let Some(ws) = cfg.risk_overrides.wash_sale_policy {
+                rp.wash_sale_policy = ws;
+            }
             rp
         });
     let effective_prompt_markdown = bundled_tpl
@@ -858,6 +978,19 @@ async fn handle_get_state(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
         fetch_ui_gateway_health(&cfg, ctl.allow_live, &ctl.secret_store),
         fetch_ui_gateway_governance(&cfg, ctl.allow_live, &ctl.secret_store),
     );
+    let diagnostics = build_ui_diagnostics(
+        &ctl,
+        &cfg,
+        &overrides,
+        &runtime,
+        &effective_risk_policy,
+        kill_switch_active,
+        pending_approvals.len(),
+        &gateway_health,
+        &gateway_governance,
+        account_snapshot.as_ref(),
+    )
+    .await;
 
     let broker_str = match cfg.broker {
         Some(BrokerKind::TradeGateway) => "trade_gateway",
@@ -923,8 +1056,11 @@ async fn handle_get_state(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
         "effective_allow_market_orders": effective_risk_policy.allow_market_orders,
         "effective_allow_extended_hours": effective_risk_policy.allow_extended_hours,
         "effective_require_bracket_on_entry": effective_risk_policy.require_bracket_on_entry,
+        "effective_auto_place_exit_orders": effective_risk_policy.auto_place_exit_orders,
+        "effective_wash_sale_policy": effective_risk_policy.wash_sale_policy.as_str(),
         "risk_overrides": cfg.risk_overrides,
     });
+    let cloud_config_sync = ctl.cloud_config_sync.read().await.clone();
     let payload = json!({
         "ui_bind": ctl.ui_bind_display,
         "sign_out_url": ctl.sign_out_url,
@@ -938,6 +1074,7 @@ async fn handle_get_state(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
         "scheduler_enabled": ctl.scheduler_enabled,
         "strict_swarm_only": ctl.strict_swarm_only,
         "runtime": runtime,
+        "cloud_config_sync": cloud_config_sync,
         "architecture": {
             "mode": if ctl.strict_swarm_only { "three_tier_isolated" } else { "two_tier_gateway_isolated" },
             "agent_secrets": ["QUANTVIBE_API_KEY", "TRADE_GATEWAY_TOKEN", "AGENT_AI_API_KEY", "QUANTVIBE_SWARM_TOKEN"],
@@ -950,6 +1087,7 @@ async fn handle_get_state(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
         },
         "gateway_health": gateway_health,
         "gateway_governance": gateway_governance,
+        "diagnostics": diagnostics,
         "market_session": market_session,
         "config": config_json,
         "effective_prompt_markdown": effective_prompt_markdown,
@@ -968,6 +1106,567 @@ async fn handle_get_gateway_governance(ctl: Arc<UiControlState>) -> Response<Ful
     let (cfg, _) = ctl.effective_config_and_overrides();
     let gov = fetch_ui_gateway_governance(&cfg, ctl.allow_live, &ctl.secret_store).await;
     json_ok(&gov)
+}
+
+async fn handle_get_status(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
+    let (cfg, overrides) = ctl.effective_config_and_overrides();
+    let runtime = ctl.runtime_status.read().await.clone();
+    let kill_switch_active = is_kill_switch_active(&cfg);
+    let pending_approvals = ctl
+        .approval_queue
+        .list(Utc::now())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.status == PendingApprovalStatus::Pending)
+        .collect::<Vec<_>>();
+    let bundled_tpl = get_bundled_template(&cfg.normalized_template_slug());
+    let effective_risk_policy = bundled_tpl
+        .as_ref()
+        .and_then(|tpl| RiskPolicy::from_template_and_overrides(&tpl.risk_profile, &cfg.risk_overrides).ok())
+        .unwrap_or_default();
+    let (account_snapshot, gateway_health, gateway_governance) = tokio::join!(
+        fetch_ui_account_snapshot(&cfg, ctl.allow_live, &ctl.secret_store),
+        fetch_ui_gateway_health(&cfg, ctl.allow_live, &ctl.secret_store),
+        fetch_ui_gateway_governance(&cfg, ctl.allow_live, &ctl.secret_store),
+    );
+    let diagnostics = build_ui_diagnostics(
+        &ctl,
+        &cfg,
+        &overrides,
+        &runtime,
+        &effective_risk_policy,
+        kill_switch_active,
+        pending_approvals.len(),
+        &gateway_health,
+        &gateway_governance,
+        account_snapshot.as_ref(),
+    )
+    .await;
+    json_ok(&diagnostics)
+}
+
+async fn probe_swarm_sidecar_health(endpoint: &str) -> Result<u16, String> {
+    let base = endpoint.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("swarm_endpoint is not configured".to_string());
+    }
+    let parsed = Url::parse(base).map_err(|e| format!("invalid swarm_endpoint URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("swarm_endpoint must use http:// or https://".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "swarm_endpoint is missing a host".to_string())?;
+    let host_clean = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let allowed = is_loopback_host(&parsed)
+        || is_private_lan_host(host_clean)
+        || (!host_clean.contains('.') && !host_clean.is_empty());
+    if !allowed {
+        return Err("swarm_endpoint host must be loopback, private LAN, or internal Compose service".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(2000))
+        .build()
+        .map_err(|e| format!("failed to build probe client: {e}"))?;
+    let url = format!("{base}/healthz");
+    match client.get(&url).send().await {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            if resp.status().is_success() {
+                Ok(code)
+            } else {
+                Err(format!("GET {url} returned HTTP {code}"))
+            }
+        }
+        Err(err) => Err(format!("unreachable ({err})")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_ui_diagnostics(
+    ctl: &UiControlState,
+    cfg: &AgentConfig,
+    overrides: &UiConfigOverrides,
+    runtime: &UiRuntimeStatus,
+    effective_risk: &RiskPolicy,
+    kill_switch_active: bool,
+    local_pending_approvals: usize,
+    gateway_health: &Value,
+    gateway_governance: &Value,
+    account_snapshot: Option<&Value>,
+) -> Value {
+    let gw_reachable = gateway_health
+        .get("reachable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let gw_token_configured = ctl
+        .secret_store
+        .resolve_runtime_secret(SecretKeyName::TradeGatewayToken)
+        .is_some();
+    let qv_key_configured = ctl
+        .secret_store
+        .resolve_runtime_secret(SecretKeyName::QuantvibeApiKey)
+        .is_some();
+    let ai_key_configured = ctl
+        .secret_store
+        .resolve_runtime_secret(SecretKeyName::AgentAiApiKey)
+        .is_some();
+
+    // Fetch read-only gateway callback, exit-plan, and wash-sale statuses concurrently when reachable.
+    let (cb_res, exit_res, ws_res) = if gw_reachable {
+        if let Ok((_, broker)) = build_gateway_client_for_ui(cfg, ctl.allow_live, &ctl.secret_store) {
+            let (c, e, w) = tokio::join!(
+                broker.fetch_gateway_callbacks_status(),
+                broker.fetch_gateway_exit_plans(),
+                broker.fetch_gateway_wash_sale_status(),
+            );
+            (c.ok(), e.ok(), w.ok())
+        } else {
+            (None, None, None)
+        }
+    } else {
+        (None, None, None)
+    };
+
+    let mut checks: Vec<Value> = Vec::with_capacity(6);
+    let mut err_count = 0usize;
+    let mut warn_count = 0usize;
+
+    // 1. Trade Gateway & Broker
+    let (gw_status, gw_detail, gw_hint): (&str, String, Option<String>) = if gw_reachable {
+        let eq = account_snapshot
+            .and_then(|s| s.get("equity_nav"))
+            .and_then(Value::as_f64)
+            .map(|v| format!(" · Equity ${v:.2}"))
+            .unwrap_or_default();
+        let summary = gateway_health
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("Connected");
+        if account_snapshot.is_none() {
+            (
+                "warn",
+                format!("Gateway reachable, but broker account snapshot failed ({summary})"),
+                Some(
+                    "Open your Trade Gateway UI (:8788) and save valid Alpaca Paper (PK...) or Live (AK...) API keys in the write-only vault."
+                        .to_string(),
+                ),
+            )
+        } else {
+            ("ok", format!("{summary}{eq}"), None)
+        }
+    } else if !gw_token_configured {
+        (
+            "error",
+            "TRADE_GATEWAY_TOKEN is not configured in quant-agent.".to_string(),
+            Some(
+                "Open the API Keys (Write-Only) tab and save the same TRADE_GATEWAY_TOKEN configured on quantvibe-trade-gateway."
+                    .to_string(),
+            ),
+        )
+    } else {
+        let raw_summary = gateway_health
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("Trade Gateway unreachable");
+        (
+            "error",
+            format!("Trade Gateway unreachable: {}", ctl.scrub_error(raw_summary)),
+            Some(
+                "Confirm the quantvibe-trade-gateway container is running, TRADE_GATEWAY_TOKEN matches both containers, and Alpaca keys are saved in the Trade Gateway UI (:8788)."
+                    .to_string(),
+            ),
+        )
+    };
+    if gw_status == "error" {
+        err_count += 1;
+    } else if gw_status == "warn" {
+        warn_count += 1;
+    }
+    checks.push(json!({
+        "id": "trade_gateway",
+        "title": "Trade Gateway & Broker",
+        "status": gw_status,
+        "detail": gw_detail,
+        "hint": gw_hint,
+    }));
+
+    // 2. Order-Fill Callbacks & Auto-Exits
+    let (cb_status, cb_detail, cb_hint): (&str, String, Option<String>) = if !gw_reachable {
+        (
+            "warn",
+            format!(
+                "Cannot inspect fill callbacks while Trade Gateway is offline (local fill monitor: {}s).",
+                cfg.exit_monitor_interval_secs
+            ),
+            Some("Restore Trade Gateway connectivity first; exit monitoring will resume automatically.".to_string()),
+        )
+    } else {
+        let registered_urls = cb_res
+            .as_ref()
+            .and_then(|v| {
+                v.get("registered_count")
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        v.get("callback_urls")
+                            .and_then(Value::as_array)
+                            .map(|a| a.len() as u64)
+                    })
+                    .or_else(|| {
+                        v.get("callbacks")
+                            .and_then(Value::as_array)
+                            .map(|a| a.len() as u64)
+                    })
+                    .or_else(|| v.get("urls").and_then(Value::as_array).map(|a| a.len() as u64))
+            })
+            .unwrap_or(0);
+        let active_plans = exit_res
+            .as_ref()
+            .and_then(|v| {
+                v.get("plans")
+                    .and_then(Value::as_array)
+                    .or_else(|| v.as_array())
+                    .map(|a| a.len())
+            })
+            .unwrap_or(0);
+        if registered_urls > 0 {
+            (
+                "ok",
+                format!(
+                    "{registered_urls} signed callback URL active · {active_plans} gateway exit plan(s) · {}s backup monitor",
+                    cfg.exit_monitor_interval_secs
+                ),
+                None,
+            )
+        } else {
+            (
+                "warn",
+                format!(
+                    "No programmatic fill callback URL registered yet · {active_plans} exit plan(s) · {}s backup monitor active",
+                    cfg.exit_monitor_interval_secs
+                ),
+                Some(
+                    "Set QUANTVIBE_FILL_CALLBACK_URL=http://quant-agent:8787/v1/callbacks/order-filled (and matching QUANT_GATEWAY_FILL_CALLBACK_URL) in Docker Compose, or upgrade quantvibe-trade-gateway to the latest image."
+                        .to_string(),
+                ),
+            )
+        }
+    };
+    if cb_status == "error" {
+        err_count += 1;
+    } else if cb_status == "warn" {
+        warn_count += 1;
+    }
+    checks.push(json!({
+        "id": "fill_callbacks_and_exits",
+        "title": "Order-Fill Callbacks & Auto-Exits",
+        "status": cb_status,
+        "detail": cb_detail,
+        "hint": cb_hint,
+    }));
+
+    // 3. AI Decision Engine / Sidecar
+    let (ai_status, ai_detail, ai_hint): (&str, String, Option<String>) = match cfg.adapter {
+        AdapterKind::Deterministic => (
+            "ok",
+            "Deterministic rules engine ($0 LLM cost — no AI API key or sidecar required).".to_string(),
+            None,
+        ),
+        AdapterKind::OpenAiCompatible => {
+            let base = cfg.openai_base_url.trim();
+            let model = cfg.openai_model.trim();
+            let is_local_llm = Url::parse(base)
+                .ok()
+                .map(|u| is_loopback_host(&u) || u.host_str().is_some_and(is_private_lan_host))
+                .unwrap_or(false);
+            if !ai_key_configured && !is_local_llm {
+                (
+                    "error",
+                    "openai_compatible selected, but no AI API key is saved.".to_string(),
+                    Some(
+                        "Open the API Keys (Write-Only) tab and save your OpenAI-compatible API key (AGENT_AI_API_KEY), or switch to $0 deterministic / OAuth-backed agent_acp."
+                            .to_string(),
+                    ),
+                )
+            } else if model.is_empty() {
+                (
+                    "warn",
+                    "OpenAI-compatible key configured, but openai_model is blank.".to_string(),
+                    Some("Set OpenAI-Compatible Model (e.g. gpt-5-mini) in the Strategy & Prompts tab.".to_string()),
+                )
+            } else {
+                (
+                    "ok",
+                    format!(
+                        "openai_compatible ready (model: {model}{}).",
+                        if base.is_empty() { "" } else { ", custom endpoint" }
+                    ),
+                    None,
+                )
+            }
+        }
+        AdapterKind::AgentAcp | AdapterKind::AgentCodex | AdapterKind::AgentSwarm | AdapterKind::McpExternal => {
+            let ep = cfg.swarm_endpoint.as_deref().unwrap_or("").trim();
+            if ep.is_empty() {
+                (
+                    "error",
+                    format!("Adapter {:?} selected, but swarm_endpoint is empty.", cfg.adapter),
+                    Some(
+                        "Set Isolated AI Sidecar Endpoint (e.g. http://agent-acp:7777 or http://agent-codex:7778) in Strategy & Prompts or QUANTVIBE_SWARM_ENDPOINT in .env."
+                            .to_string(),
+                    ),
+                )
+            } else {
+                match probe_swarm_sidecar_health(ep).await {
+                    Ok(code) => (
+                        "ok",
+                        format!("Isolated sidecar healthy at {ep} (HTTP {code} /healthz)."),
+                        None,
+                    ),
+                    Err(reason) => {
+                        let hint = if matches!(cfg.adapter, AdapterKind::AgentCodex) {
+                            "Check that your agent-codex container is running on agent-llm-net and configured with OPENAI_API_KEY and matching AGENT_SWARM_TOKEN."
+                        } else {
+                            "Check that your agent-acp sidecar container is running on agent-llm-net with your logged-in ACP CLI OAuth JSON mounted (chmod 0600) and matching AGENT_SWARM_TOKEN. No cloud studio API key is needed."
+                        };
+                        (
+                            "error",
+                            format!("AI sidecar probe failed at {ep}: {}", ctl.scrub_error(&reason)),
+                            Some(hint.to_string()),
+                        )
+                    }
+                }
+            }
+        }
+        AdapterKind::CodexCli => {
+            if ai_key_configured {
+                ("ok", "codex_cli adapter configured with API key.".to_string(), None)
+            } else {
+                (
+                    "error",
+                    "codex_cli selected, but no AI API key is saved.".to_string(),
+                    Some("Save your OpenAI API key (AGENT_AI_API_KEY) in the API Keys tab.".to_string()),
+                )
+            }
+        }
+    };
+    if ai_status == "error" {
+        err_count += 1;
+    } else if ai_status == "warn" {
+        warn_count += 1;
+    }
+    checks.push(json!({
+        "id": "ai_engine",
+        "title": "AI Decision Engine",
+        "status": ai_status,
+        "detail": ai_detail,
+        "hint": ai_hint,
+    }));
+
+    // 4. QuantVibe Platform Sync (Optional)
+    let (plat_status, plat_detail, plat_hint): (&str, String, Option<String>) = if qv_key_configured {
+        (
+            "ok",
+            format!(
+                "QUANTVIBE_API_KEY configured · endpoint {} (policy: {})",
+                cfg.api_base_url,
+                cfg.upload_policy.as_str()
+            ),
+            None,
+        )
+    } else {
+        (
+            "info",
+            "Running in standalone local mode (no QUANTVIBE_API_KEY configured).".to_string(),
+            Some(
+                "Optional: create an Agent API Key at https://quantvibe.app/terminal/account?tab=agents and save it in API Keys (Write-Only) to enable Desk Cards, GroundTruthPacks, and My Traders Arena tracking."
+                    .to_string(),
+            ),
+        )
+    };
+    checks.push(json!({
+        "id": "platform_telemetry",
+        "title": "QuantVibe Platform Sync",
+        "status": plat_status,
+        "detail": plat_detail,
+        "hint": plat_hint,
+    }));
+
+    // 5. Safety Guardrails & Wash-Sale Protection
+    let gw_pending_approvals = gateway_governance
+        .get("approvals")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let total_pending = local_pending_approvals + gw_pending_approvals;
+    let active_ws_cooldowns = ws_res
+        .as_ref()
+        .and_then(|v| v.get("cooldowns").and_then(Value::as_array).map(|a| a.len()))
+        .unwrap_or(0);
+    let gw_ws_policy = gateway_governance
+        .get("preferences")
+        .and_then(|p| p.get("wash_sale_policy"))
+        .and_then(Value::as_str)
+        .unwrap_or(effective_risk.wash_sale_policy.as_str());
+    let (guard_status, guard_detail, guard_hint): (&str, String, Option<String>) =
+        if kill_switch_active {
+            (
+                "error",
+                "Emergency Kill Switch is ACTIVE — all new opening trades are halted.".to_string(),
+                Some("Review your open positions and click Clear Kill Switch in the header when ready to resume.".to_string()),
+            )
+        } else if overrides.paused {
+            (
+                "warn",
+                "Scheduler is PAUSED — automated cycles will not run until resumed.".to_string(),
+                Some("Click Resume in the top header bar to re-enable scheduled cycles.".to_string()),
+            )
+        } else if total_pending > 0 {
+            (
+                "warn",
+                format!(
+                    "{total_pending} order(s) awaiting Stage B human approval · GTC brackets {} · 30d Wash-Sale: {} ({active_ws_cooldowns} cooldown(s))",
+                    if effective_risk.require_bracket_on_entry { "ON" } else { "OFF" },
+                    gw_ws_policy.to_ascii_uppercase()
+                ),
+                Some("Review pending orders on the Overview tab to approve or reject them before TTL expiry.".to_string()),
+            )
+        } else {
+            (
+                "ok",
+                format!(
+                    "GTC brackets {} · Auto-exits {} · 30d IRS Wash-Sale: {} ({active_ws_cooldowns} active cooldown(s))",
+                    if effective_risk.require_bracket_on_entry { "ON" } else { "OFF" },
+                    if effective_risk.auto_place_exit_orders { "ON" } else { "OFF" },
+                    gw_ws_policy.to_ascii_uppercase()
+                ),
+                None,
+            )
+        };
+    if guard_status == "error" {
+        err_count += 1;
+    } else if guard_status == "warn" {
+        warn_count += 1;
+    }
+    checks.push(json!({
+        "id": "safety_guardrails",
+        "title": "Safety Guardrails & Wash-Sale Guard",
+        "status": guard_status,
+        "detail": guard_detail,
+        "hint": guard_hint,
+    }));
+
+    // 6. Scheduler & Last Cycle
+    let (sched_status, sched_detail, sched_hint): (&str, String, Option<String>) =
+        if let Some(ref err) = runtime.last_error {
+            let clean_err = ctl.scrub_error(err);
+            (
+                "error",
+                format!(
+                    "Last cycle failed ({} completed): {clean_err}",
+                    runtime.cycles_completed
+                ),
+                Some(
+                    "Fix the issue reported above (commonly broker keys, AI engine/sidecar auth, or network access), then click Run Cycle Now to re-test."
+                        .to_string(),
+                ),
+            )
+        } else if matches!(
+            runtime.state.as_str(),
+            "awaiting_credentials" | "waiting_for_setup"
+        ) {
+            (
+                "warn",
+                "Waiting for initial credential setup before starting cycles.".to_string(),
+                Some(
+                    "Save TRADE_GATEWAY_TOKEN in the API Keys tab (and Alpaca keys in Trade Gateway UI :8788), then click Run Cycle Now."
+                        .to_string(),
+                ),
+            )
+        } else if !ctl.scheduler_enabled {
+            (
+                "warn",
+                format!(
+                    "UI-only mode (background scheduler disabled) · {} cycle(s) completed.",
+                    runtime.cycles_completed
+                ),
+                Some("Launch with quant-agent daemon (default in Docker Compose) for automatic scheduled cycles.".to_string()),
+            )
+        } else {
+            let last_str = runtime
+                .last_cycle_utc
+                .as_deref()
+                .map(|t| format!("last cycle {t}"))
+                .unwrap_or_else(|| "awaiting first cycle".to_string());
+            (
+                "ok",
+                format!(
+                    "Active (every {}s) · {} cycle(s) completed · {last_str}",
+                    cfg.interval_seconds, runtime.cycles_completed
+                ),
+                None,
+            )
+        };
+    if sched_status == "error" {
+        err_count += 1;
+    } else if sched_status == "warn" {
+        warn_count += 1;
+    }
+    checks.push(json!({
+        "id": "scheduler_and_cycles",
+        "title": "Scheduler & Last Cycle",
+        "status": sched_status,
+        "detail": sched_detail,
+        "hint": sched_hint,
+    }));
+
+    let (overall, summary) = if matches!(
+        runtime.state.as_str(),
+        "awaiting_credentials" | "waiting_for_setup"
+    ) && !gw_token_configured
+    {
+        (
+            "setup_required",
+            "Setup required: save TRADE_GATEWAY_TOKEN and broker keys to start trading.".to_string(),
+        )
+    } else if err_count > 0 {
+        (
+            "error",
+            format!(
+                "{err_count} error(s) and {warn_count} warning(s) need attention — see hints below."
+            ),
+        )
+    } else if warn_count > 0 {
+        (
+            "degraded",
+            format!(
+                "Operational with {warn_count} warning(s) — review hints below."
+            ),
+        )
+    } else {
+        (
+            "healthy",
+            format!(
+                "All {} checks healthy ({} mode, {} adapter).",
+                checks.len(),
+                cfg.execution_env.as_str().to_ascii_lowercase(),
+                cfg.adapter.as_str()
+            ),
+        )
+    };
+
+    json!({
+        "overall": overall,
+        "summary": summary,
+        "checked_at_utc": Utc::now().to_rfc3339(),
+        "error_count": err_count,
+        "warning_count": warn_count,
+        "checks": checks,
+    })
 }
 
 fn market_session_display_label(session: MarketSession, mode: ScheduleMode) -> &'static str {
@@ -1551,7 +2250,106 @@ async fn handle_update_config(
         return json_error(StatusCode::BAD_REQUEST, &ctl.scrub_error(&err));
     }
     ctl.config_changed_notify.notify_waiters();
-    json_ok(&json!({ "ok": true }))
+    let (cloud_synced, cloud_sync_error) = match sync_config_to_cloud(&ctl, "local_ui_save").await {
+        Ok(Some(_)) => (true, None),
+        Ok(None) => (false, None),
+        Err(err) => (false, Some(err)),
+    };
+    json_ok(&json!({
+        "ok": true,
+        "cloud_synced": cloud_synced,
+        "cloud_sync_error": cloud_sync_error
+    }))
+}
+
+/// Immediately pushes a strictly non-secret local configuration snapshot to QuantVibe Cloud
+/// (`POST /api/v1/platform/agents/{agent_id}/telemetry/config`) when Cloud telemetry is active.
+///
+/// Returns `Ok(None)` when telemetry is disabled or no `QUANTVIBE_API_KEY` is configured so
+/// standalone local-only runs stay quiet and zero-latency.
+pub async fn sync_config_to_cloud(
+    ctl: &UiControlState,
+    source: &str,
+) -> Result<Option<crate::wire::TelemetryConfigSyncResponse>, String> {
+    let (cfg, ov) = ctl.effective_config_and_overrides();
+    if ctl.no_telemetry || !cfg.push_telemetry {
+        return Ok(None);
+    }
+    let api_key = ctl
+        .secret_store
+        .resolve_runtime_secret(SecretKeyName::QuantvibeApiKey);
+    if api_key.is_none() {
+        return Ok(None);
+    }
+    let client = QuantVibeClient::from_config(&cfg, api_key)
+    .map_err(|e| ctl.scrub_error(&e.to_string()))?
+    .with_retry_config(1, 150);
+
+    let req = build_config_sync_request(
+        &cfg,
+        ov.paused,
+        is_kill_switch_active(&cfg),
+        ctl.strict_swarm_only,
+        (!ov.updated_at_utc.trim().is_empty()).then_some(ov.updated_at_utc.as_str()),
+        source,
+    );
+    let local_sha = req.config.config_sha256.clone();
+
+    match tokio::time::timeout(
+        Duration::from_secs(4),
+        client.push_config(&cfg.agent_id, &req),
+    )
+    .await
+    {
+        Ok(Ok(resp)) => {
+            let synced_ts = if resp.server_ingested_at_utc.trim().is_empty() {
+                Utc::now().to_rfc3339()
+            } else {
+                resp.server_ingested_at_utc.clone()
+            };
+            let mut st = ctl.cloud_config_sync.write().await;
+            st.last_synced_at_utc = Some(synced_ts);
+            st.last_config_sha256 = Some(if resp.config_sha256.trim().is_empty() {
+                local_sha
+            } else {
+                resp.config_sha256.clone()
+            });
+            st.last_source = Some(source.to_string());
+            st.last_error = None;
+            Ok(Some(resp))
+        }
+        Ok(Err(err)) => {
+            let msg = ctl.scrub_error(&err.to_string());
+            let mut st = ctl.cloud_config_sync.write().await;
+            st.last_source = Some(source.to_string());
+            st.last_error = Some(msg.clone());
+            Err(msg)
+        }
+        Err(_) => {
+            let msg = "cloud config sync timed out after 4s".to_string();
+            let mut st = ctl.cloud_config_sync.write().await;
+            st.last_source = Some(source.to_string());
+            st.last_error = Some(msg.clone());
+            Err(msg)
+        }
+    }
+}
+
+async fn handle_sync_config_now(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
+    match sync_config_to_cloud(&ctl, "manual_sync").await {
+        Ok(Some(resp)) => json_ok(&json!({
+            "ok": true,
+            "synced": true,
+            "config_sha256": resp.config_sha256,
+            "server_ingested_at_utc": resp.server_ingested_at_utc
+        })),
+        Ok(None) => json_ok(&json!({
+            "ok": true,
+            "synced": false,
+            "message": "Cloud config sync skipped (QUANTVIBE_API_KEY not configured or telemetry disabled)."
+        })),
+        Err(err) => json_error(StatusCode::BAD_GATEWAY, &err),
+    }
 }
 
 async fn handle_pause_toggle(paused: bool, ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
@@ -1569,7 +2367,11 @@ async fn handle_pause_toggle(paused: bool, ctl: Arc<UiControlState>) -> Response
         };
     }
     ctl.config_changed_notify.notify_waiters();
-    json_ok(&json!({ "ok": true, "paused": paused }))
+    let cloud_synced = matches!(
+        sync_config_to_cloud(&ctl, "local_ui_pause").await,
+        Ok(Some(_))
+    );
+    json_ok(&json!({ "ok": true, "paused": paused, "cloud_synced": cloud_synced }))
 }
 
 #[derive(Deserialize)]
@@ -1646,10 +2448,15 @@ async fn handle_kill_switch(
             gateway_synced = true;
         }
     }
+    let cloud_synced = matches!(
+        sync_config_to_cloud(&ctl, "local_ui_kill_switch").await,
+        Ok(Some(_))
+    );
     json_ok(&json!({
         "ok": true,
         "kill_switch_active": active_now,
-        "gateway_synced": gateway_synced
+        "gateway_synced": gateway_synced,
+        "cloud_synced": cloud_synced
     }))
 }
 
@@ -1764,12 +2571,7 @@ async fn handle_run_now(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
     let api_key = ctl
         .secret_store
         .resolve_runtime_secret(SecretKeyName::QuantvibeApiKey);
-    let client = match QuantVibeClient::new_with_policy(
-        &cfg.api_base_url,
-        api_key,
-        cfg.upload_policy,
-        &cfg.allowed_upload_hosts,
-    ) {
+    let client = match QuantVibeClient::from_config(&cfg, api_key) {
         Ok(c) => c,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, &ctl.scrub_error(&err.to_string())),
     };
@@ -1844,12 +2646,7 @@ async fn handle_approve_order(
     let api_key = ctl
         .secret_store
         .resolve_runtime_secret(SecretKeyName::QuantvibeApiKey);
-    let client = match QuantVibeClient::new_with_policy(
-        &cfg.api_base_url,
-        api_key,
-        cfg.upload_policy,
-        &cfg.allowed_upload_hosts,
-    ) {
+    let client = match QuantVibeClient::from_config(&cfg, api_key) {
         Ok(c) => c,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, &ctl.scrub_error(&err.to_string())),
     };
@@ -2010,6 +2807,11 @@ mod tests {
         assert!(APP_JS.contains("makeCell(rationaleText"));
         assert!(APP_JS.contains("fmtShortTime(snap.as_of_utc)"));
         assert!(APP_JS.contains("fmtShortTime(rtLast)"));
+        assert!(APP_JS.contains("fmtShortTime(diag.checked_at_utc)"));
+        assert!(
+            !APP_JS.contains("fmtTimestamp"),
+            "app.js must use defined fmtShortTime rather than undefined fmtTimestamp"
+        );
     }
 
     #[test]
@@ -2019,6 +2821,14 @@ mod tests {
         assert!(APP_JS.contains("cfg.effective_allow_market_orders"));
         assert!(APP_JS.contains("cfg.effective_allow_extended_hours"));
         assert!(APP_JS.contains("cfg.effective_require_bracket_on_entry"));
+        assert!(APP_JS.contains("cfg.effective_wash_sale_policy"));
+        assert!(INDEX_HTML.contains("id=\"risk-wash-sale-policy\""));
+        assert!(INDEX_HTML.contains("for=\"risk-wash-sale-policy\""));
+        assert!(INDEX_HTML.contains("id=\"gw-pref-wash-sale-policy\""));
+        assert!(INDEX_HTML.contains("for=\"gw-pref-wash-sale-policy\""));
+        assert!(INDEX_HTML.contains("id=\"tab-status\""));
+        assert!(INDEX_HTML.contains("id=\"panel-status\""));
+        assert!(INDEX_HTML.contains("id=\"status-checks-grid\""));
         assert!(!APP_JS.contains("$(\"risk-allow-options\").checked = Boolean(r.allow_options)"));
 
         let tpl = get_bundled_template("system-short-term-alpha").expect("bundled template");
@@ -2031,6 +2841,8 @@ mod tests {
         assert!(policy.allow_short);
         assert!(policy.allow_extended_hours);
         assert!(policy.require_bracket_on_entry);
+        assert!(policy.auto_place_exit_orders);
+        assert_eq!(policy.wash_sale_policy, crate::wash_sale::WashSalePolicy::Block);
         assert!(!policy.allow_market_orders);
     }
 
@@ -2114,8 +2926,8 @@ mod tests {
             .expect("bad host req");
         assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
 
-        // 6. Exact case-insensitive match on trusted email -> 200 OK on `/` and `/api/state`.
-        for path in ["/", "/api/state"] {
+        // 6. Exact case-insensitive match on trusted email -> 200 OK on `/`, `/api/state`, `/api/status`.
+        for path in ["/", "/api/state", "/api/status"] {
             let ok = client
                 .get(format!("{base}{path}"))
                 .header(header::HOST, "trader.example.com")
@@ -2290,5 +3102,578 @@ mod tests {
 
         let _ = tx2.send(true);
         h2.join_handle.abort();
+    }
+
+    #[test]
+    fn private_lan_http_origin_allowed_only_for_private_hosts_not_imds_or_public() {
+        assert!(is_private_lan_host("192.168.1.50"));
+        assert!(is_private_lan_host("10.0.0.12"));
+        assert!(is_private_lan_host("172.16.4.8"));
+        assert!(is_private_lan_host("100.88.1.2"));
+        assert!(is_private_lan_host("[fd00::1]"));
+        assert!(is_private_lan_host("my-nas.local"));
+        assert!(!is_private_lan_host("169.254.169.254"));
+        assert!(!is_private_lan_host("8.8.8.8"));
+        assert!(!is_private_lan_host("trader.example.com"));
+
+        // Private LAN IP allows same-origin HTTP when configured in QUANTVIBE_UI_ALLOWED_HOST.
+        assert!(is_same_allowed_origin(
+            "http://192.168.1.50:8787",
+            "192.168.1.50:8787",
+            Some("192.168.1.50")
+        ));
+        assert!(is_same_allowed_origin(
+            "https://192.168.1.50:8787",
+            "192.168.1.50:8787",
+            Some("192.168.1.50")
+        ));
+        // Cross-origin LAN IP or mismatched port is rejected.
+        assert!(!is_same_allowed_origin(
+            "http://192.168.1.99:8787",
+            "192.168.1.50:8787",
+            Some("192.168.1.50")
+        ));
+        assert!(!is_same_allowed_origin(
+            "http://192.168.1.50:9999",
+            "192.168.1.50:8787",
+            Some("192.168.1.50")
+        ));
+        // IMDS link-local and public hostnames still reject plaintext http://.
+        assert!(!is_same_allowed_origin(
+            "http://169.254.169.254:8787",
+            "169.254.169.254:8787",
+            Some("169.254.169.254")
+        ));
+        assert!(!is_same_allowed_origin(
+            "http://trader.example.com",
+            "trader.example.com",
+            Some("trader.example.com")
+        ));
+        assert!(is_same_allowed_origin(
+            "https://trader.example.com",
+            "trader.example.com",
+            Some("trader.example.com")
+        ));
+    }
+
+    #[tokio::test]
+    async fn api_status_returns_structured_diagnostics_and_actionable_hints() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = AgentConfig {
+            adapter: AdapterKind::AgentAcp,
+            swarm_endpoint: Some("http://127.0.0.1:1".to_string()),
+            trade_gateway_url: Some("http://127.0.0.1:1".to_string()),
+            ..Default::default()
+        };
+        let ctl = UiControlState::with_stores(
+            cfg,
+            "127.0.0.1:0".to_string(),
+            false,
+            true,
+            true,
+            SecretStore::new(dir.path().join("secrets.json")),
+            UiOverridesStore::new(dir.path().join("overrides.json")),
+            UiHistoryStore::new(dir.path().join("history.json")),
+            ApprovalQueue::new(dir.path().join("approvals.json")),
+        );
+        let (tx, rx) = watch::channel(false);
+        let handle = spawn_ui_server("127.0.0.1:0", Arc::new(ctl), rx)
+            .await
+            .expect("spawn ui server");
+        let base = format!("http://{}", handle.local_addr);
+        let client = reqwest::Client::new();
+        let diag: Value = client
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .expect("get /api/status")
+            .json()
+            .await
+            .expect("status json");
+        assert_eq!(diag["overall"].as_str(), Some("error"));
+        let checks = diag["checks"].as_array().expect("checks array");
+        assert_eq!(checks.len(), 6);
+        let ai_check = checks
+            .iter()
+            .find(|c| c["id"].as_str() == Some("ai_engine"))
+            .expect("ai_engine check");
+        assert_eq!(ai_check["status"].as_str(), Some("error"));
+        assert!(
+            ai_check["hint"]
+                .as_str()
+                .unwrap_or("")
+                .contains("OAuth JSON"),
+            "agent_acp hint should guide OAuth JSON mount: {ai_check:?}"
+        );
+        let _ = tx.send(true);
+        handle.join_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ui_app_js_loads_live_api_state_and_status_without_reference_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = AgentConfig {
+            adapter: AdapterKind::AgentAcp,
+            swarm_endpoint: Some("http://127.0.0.1:1".to_string()),
+            trade_gateway_url: Some("http://127.0.0.1:1".to_string()),
+            ..Default::default()
+        };
+        let ctl = UiControlState::with_stores(
+            cfg,
+            "127.0.0.1:0".to_string(),
+            false,
+            true,
+            true,
+            SecretStore::new(dir.path().join("secrets.json")),
+            UiOverridesStore::new(dir.path().join("overrides.json")),
+            UiHistoryStore::new(dir.path().join("history.json")),
+            ApprovalQueue::new(dir.path().join("approvals.json")),
+        );
+        let (tx, rx) = watch::channel(false);
+        let handle = spawn_ui_server("127.0.0.1:0", Arc::new(ctl), rx)
+            .await
+            .expect("spawn ui server");
+        let base = format!("http://{}", handle.local_addr);
+        let client = reqwest::Client::new();
+        let state_json = client
+            .get(format!("{base}/api/state"))
+            .send()
+            .await
+            .expect("get /api/state")
+            .text()
+            .await
+            .expect("state text");
+        let status_json = client
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .expect("get /api/status")
+            .text()
+            .await
+            .expect("status text");
+        let _ = tx.send(true);
+        handle.join_handle.abort();
+
+        // Execute the real embedded app.js against the real /api/state and /api/status payloads
+        // whenever Node.js is available so undefined helper regressions (e.g. fmtTimestamp) fail fast.
+        let node_check = std::process::Command::new("node").arg("--version").output();
+        if !matches!(node_check, Ok(out) if out.status.success()) {
+            return;
+        }
+
+        let harness = r#"
+const vm = require("vm");
+const html = process.env.QV_INDEX_HTML || "";
+const js = process.env.QV_APP_JS || "";
+const stateBody = process.env.QV_STATE_JSON || "{}";
+const statusBody = process.env.QV_STATUS_JSON || "{}";
+
+function makeEl(tag, id) {
+  const attrs = {};
+  const listeners = {};
+  const classes = new Set();
+  const el = {
+    tagName: String(tag || "DIV").toUpperCase(),
+    id: id || "",
+    className: "",
+    textContent: "",
+    value: "",
+    checked: false,
+    disabled: false,
+    open: false,
+    children: [],
+    dataset: {},
+    style: {},
+    parentNode: null,
+    classList: {
+      add: (...cs) => cs.forEach((c) => classes.add(c)),
+      remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+      toggle: (c, force) => {
+        if (force === undefined) {
+          if (classes.has(c)) classes.delete(c);
+          else classes.add(c);
+        } else if (force) {
+          classes.add(c);
+        } else {
+          classes.delete(c);
+        }
+      },
+      contains: (c) => classes.has(c),
+    },
+    setAttribute: (k, v) => { attrs[k] = String(v); },
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    removeAttribute: (k) => { delete attrs[k]; },
+    appendChild: (child) => { child.parentNode = el; el.children.push(child); return child; },
+    removeChild: (child) => {
+      const i = el.children.indexOf(child);
+      if (i >= 0) el.children.splice(i, 1);
+      child.parentNode = null;
+      return child;
+    },
+    replaceChildren: (...nodes) => {
+      el.children = [];
+      nodes.forEach((n) => { n.parentNode = el; el.children.push(n); });
+    },
+    addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatchEvent: async (ev) => {
+      for (const fn of (listeners[ev.type] || [])) {
+        await fn(ev);
+      }
+    },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    focus: () => {},
+    showModal: () => { el.open = true; },
+    close: () => { el.open = false; },
+  };
+  return el;
+}
+
+const byId = new Map();
+for (const m of html.matchAll(/<([a-zA-Z0-9-]+)\b[^>]*\bid="([^"]+)"[^>]*>/g)) {
+  const el = makeEl(m[1], m[2]);
+  const tabMatch = m[0].match(/\bdata-tab="([^"]+)"/);
+  if (tabMatch) el.dataset.tab = tabMatch[1];
+  byId.set(m[2], el);
+}
+const docListeners = {};
+const doc = {
+  hidden: false,
+  getElementById: (id) => byId.get(id) || null,
+  querySelectorAll: (sel) => {
+    if (sel === ".tab-btn") return [...byId.values()].filter((e) => e.id.startsWith("tab-"));
+    if (sel === ".tab-panel") return [...byId.values()].filter((e) => e.id.startsWith("panel-"));
+    return [];
+  },
+  createElement: (tag) => makeEl(tag, ""),
+  createTextNode: (txt) => ({ nodeType: 3, textContent: String(txt), parentNode: null }),
+  addEventListener: (ev, fn) => { (docListeners[ev] = docListeners[ev] || []).push(fn); },
+};
+
+const ctx = {
+  document: doc,
+  window: { setTimeout: () => 1, setInterval: () => 1, location: { origin: "http://127.0.0.1:8787" } },
+  fetch: async (url) => ({
+    ok: true,
+    status: 200,
+    text: async () => (url === "/api/status" ? statusBody : stateBody),
+  }),
+  Intl, URL, Date, Number, String, Boolean, Array, Object, JSON, Math, Error, RegExp, Promise, encodeURIComponent, console,
+};
+ctx.globalThis = ctx;
+
+vm.runInNewContext(js, ctx, { filename: "app.js" });
+(async () => {
+  for (const fn of (docListeners.DOMContentLoaded || [])) {
+    await fn();
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  const errToasts1 = byId.get("toast-region").children
+    .filter((c) => String(c.className).includes("toast-err"))
+    .map((c) => c.textContent);
+  if (errToasts1.length > 0) {
+    throw new Error("Initial refreshState emitted error toast(s): " + JSON.stringify(errToasts1));
+  }
+  const checkedAt = byId.get("status-checked-at").textContent;
+  if (!/^Checked: \d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(checkedAt)) {
+    throw new Error("Expected formatted local timestamp in #status-checked-at, got: " + JSON.stringify(checkedAt));
+  }
+  const cards = byId.get("status-checks-grid").children;
+  if (cards.length !== 6) {
+    throw new Error("Expected 6 diagnostic cards, got: " + cards.length);
+  }
+  await byId.get("btn-recheck-status").dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 30));
+  const errToasts2 = byId.get("toast-region").children
+    .filter((c) => String(c.className).includes("toast-err"))
+    .map((c) => c.textContent);
+  if (errToasts2.length > 0) {
+    throw new Error("Re-check status emitted error toast(s): " + JSON.stringify(errToasts2));
+  }
+})().catch((err) => {
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
+});
+"#;
+
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(harness)
+            .env("QV_INDEX_HTML", INDEX_HTML)
+            .env("QV_APP_JS", APP_JS)
+            .env("QV_STATE_JSON", state_json)
+            .env("QV_STATUS_JSON", status_json)
+            .output()
+            .expect("spawn node for app.js runtime regression check");
+        assert!(
+            output.status.success(),
+            "app.js runtime regression failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn local_config_save_pause_and_manual_sync_push_zero_secret_snapshot_to_cloud() {
+        use std::sync::Mutex;
+
+        let captured: Arc<Mutex<Vec<(String, String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured);
+
+        // Minimal local mock Cloud telemetry server capturing POST /api/v1/platform/agents/{id}/telemetry/config
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock cloud");
+        let cloud_addr = listener.local_addr().expect("cloud addr");
+        let cloud_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap_req = Arc::clone(&cap_clone);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(move |req: Request<Incoming>| {
+                                let cap_inner = Arc::clone(&cap_req);
+                                async move {
+                                    let path = req.uri().path().to_string();
+                                    let auth = req
+                                        .headers()
+                                        .get(header::AUTHORIZATION)
+                                        .and_then(|v| v.to_str().ok())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let bytes = req
+                                        .into_body()
+                                        .collect()
+                                        .await
+                                        .map(|b| b.to_bytes())
+                                        .unwrap_or_default();
+                                    let body: Value =
+                                        serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                                    let sha = body["config"]["config_sha256"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let aid = body["agent_id"].as_str().unwrap_or("").to_string();
+                                    cap_inner.lock().unwrap().push((path, auth, body));
+                                    let resp = json!({
+                                        "ok": true,
+                                        "agent_id": aid,
+                                        "config_sha256": sha,
+                                        "server_ingested_at_utc": "2026-12-08T07:35:00Z"
+                                    });
+                                    Ok::<_, std::convert::Infallible>(json_ok(&resp))
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let secret_store = SecretStore::new(dir.path().join("secrets.json"));
+        secret_store
+            .save_secret(SecretKeyName::QuantvibeApiKey, "qv_agent_sync_secret_9988776655")
+            .expect("save api key");
+        secret_store
+            .save_secret(SecretKeyName::TradeGatewayToken, "gw_top_secret_token_do_not_leak")
+            .expect("save gw token");
+
+        let cfg = AgentConfig {
+            agent_id: "ag_sync_test_01".to_string(),
+            api_base_url: format!("http://{cloud_addr}"),
+            push_telemetry: true,
+            broker: Some(BrokerKind::TradeGateway),
+            trade_gateway_url: Some("http://127.0.0.1:8788".to_string()),
+            ..Default::default()
+        };
+        let ctl = UiControlState::with_stores(
+            cfg,
+            "127.0.0.1:0".to_string(),
+            false,
+            false,
+            true,
+            secret_store,
+            UiOverridesStore::new(dir.path().join("overrides.json")),
+            UiHistoryStore::new(dir.path().join("history.json")),
+            ApprovalQueue::new(dir.path().join("approvals.json")),
+        );
+        let (tx, rx) = watch::channel(false);
+        let handle = spawn_ui_server("127.0.0.1:0", Arc::new(ctl), rx)
+            .await
+            .expect("spawn ui server");
+        let base = format!("http://{}", handle.local_addr);
+        let http = reqwest::Client::new();
+
+        // 1. Save config via POST /api/config -> immediately syncs to Cloud
+        let save_resp: Value = http
+            .post(format!("{base}/api/config"))
+            .header("X-Quant-Agent-UI", "1")
+            .header("Origin", &base)
+            .json(&json!({
+                "template_slug": "system-short-term-alpha",
+                "interval_seconds": 600,
+                "symbols": ["NVDA", "MSFT"],
+                "benchmark_symbol": "QQQ",
+                "schedule_mode": "23_5",
+                "risk_overrides": {
+                    "max_single_position_pct": 0.15,
+                    "allow_options": true,
+                    "wash_sale_policy": "warn"
+                }
+            }))
+            .send()
+            .await
+            .expect("post /api/config")
+            .json()
+            .await
+            .expect("save json");
+        assert_eq!(save_resp["ok"], true);
+        assert_eq!(save_resp["cloud_synced"], true);
+
+        // 2. Pause via POST /api/control/pause -> immediately syncs paused=true to Cloud
+        let pause_resp: Value = http
+            .post(format!("{base}/api/control/pause"))
+            .header("X-Quant-Agent-UI", "1")
+            .header("Origin", &base)
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("post /api/control/pause")
+            .json()
+            .await
+            .expect("pause json");
+        assert_eq!(pause_resp["paused"], true);
+        assert_eq!(pause_resp["cloud_synced"], true);
+
+        // 3. Manual sync via POST /api/control/sync-config
+        let sync_resp: Value = http
+            .post(format!("{base}/api/control/sync-config"))
+            .header("X-Quant-Agent-UI", "1")
+            .header("Origin", &base)
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("post /api/control/sync-config")
+            .json()
+            .await
+            .expect("sync json");
+        assert_eq!(sync_resp["synced"], true);
+
+        // 4. Verify captured Cloud payloads: accurate fields + ZERO leaked secrets!
+        let rows = captured.lock().unwrap().clone();
+        assert_eq!(rows.len(), 3, "expected 3 config sync pushes (save, pause, manual)");
+        for (path, auth, body) in &rows {
+            assert_eq!(path, "/api/v1/platform/agents/ag_sync_test_01/telemetry/config");
+            assert_eq!(auth, "Bearer qv_agent_sync_secret_9988776655");
+            let raw = serde_json::to_string(body).unwrap();
+            assert!(!raw.contains("qv_agent_sync_secret_9988776655"));
+            assert!(!raw.contains("gw_top_secret_token_do_not_leak"));
+            assert!(!raw.contains("trade_gateway_url"));
+            assert_eq!(body["config"]["template_slug"], "system-short-term-alpha");
+            assert_eq!(body["config"]["interval_seconds"], 600);
+            assert_eq!(body["config"]["benchmark_symbol"], "QQQ");
+            assert_eq!(body["config"]["symbols"], json!(["MSFT", "NVDA"]));
+            assert_eq!(body["config"]["risk_policy"]["allow_options"], true);
+            assert_eq!(body["config"]["risk_policy"]["wash_sale_policy"], "warn");
+        }
+        assert_eq!(rows[0].2["source"], "local_ui_save");
+        assert_eq!(rows[0].2["config"]["paused"], false);
+        assert_eq!(rows[1].2["source"], "local_ui_pause");
+        assert_eq!(rows[1].2["config"]["paused"], true);
+        assert_eq!(rows[2].2["source"], "manual_sync");
+
+        // 5. Verify /api/state exposes cloud_config_sync metadata
+        let state: Value = http
+            .get(format!("{base}/api/state"))
+            .send()
+            .await
+            .expect("get /api/state")
+            .json()
+            .await
+            .expect("state json");
+        assert_eq!(
+            state["cloud_config_sync"]["last_synced_at_utc"],
+            "2026-12-08T07:35:00Z"
+        );
+        assert!(state["cloud_config_sync"]["last_error"].is_null());
+
+        let _ = tx.send(true);
+        handle.join_handle.abort();
+        cloud_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ui_csp_zero_inline_styles_favicon_and_humanized_labels() {
+        // Strict `style-src 'self'` CSP compliance: zero inline `style=` attributes in index.html.
+        assert!(
+            !INDEX_HTML.contains("style=\""),
+            "index.html must not contain inline style= attributes under strict style-src 'self' CSP"
+        );
+        assert!(
+            INDEX_HTML.contains("rel=\"icon\""),
+            "index.html should declare an inline data-URI favicon"
+        );
+        assert!(
+            APP_JS.contains("fmtScheduleMode")
+                && APP_JS.contains("Extended (23/5)")
+                && APP_JS.contains("cancelLiveConfirmDialog")
+                && APP_JS.contains("see System Status tab."),
+            "app.js must humanize schedule modes, revert live select on cancel, and clarify overview health strip"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = AgentConfig {
+            agent_id: "ag_ui_csp_test".to_string(),
+            ..Default::default()
+        };
+        let ctl = UiControlState::with_stores(
+            cfg,
+            "127.0.0.1:0".to_string(),
+            false,
+            true,
+            false,
+            SecretStore::new(dir.path().join("secrets.json")),
+            UiOverridesStore::new(dir.path().join("overrides.json")),
+            UiHistoryStore::new(dir.path().join("history.json")),
+            ApprovalQueue::new(dir.path().join("approvals.json")),
+        );
+        let (tx, rx) = watch::channel(false);
+        let handle = spawn_ui_server("127.0.0.1:0", Arc::new(ctl), rx)
+            .await
+            .expect("spawn ui server");
+        let base = format!("http://{}", handle.local_addr);
+        let http = reqwest::Client::new();
+
+        let fav = http
+            .get(format!("{base}/favicon.ico"))
+            .send()
+            .await
+            .expect("get /favicon.ico");
+        assert_eq!(fav.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let status: Value = http
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .expect("get /api/status")
+            .json()
+            .await
+            .expect("status json");
+        let checks = status["checks"].as_array().expect("checks array");
+        for chk in checks {
+            if let Some(hint) = chk.get("hint").and_then(Value::as_str) {
+                assert!(
+                    !hint.contains('`'),
+                    "diagnostic hint must not leak raw markdown backticks: {hint}"
+                );
+            }
+        }
+
+        let _ = tx.send(true);
+        handle.join_handle.abort();
     }
 }

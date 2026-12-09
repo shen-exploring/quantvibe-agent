@@ -18,6 +18,9 @@ name = "quant-agent"
 path = "src/main.rs"
 
 [dependencies]
+agent-swarm-client = { git = "https://github.com/omnisolo-llc/agent-swarm", tag = "v0.2.0" }
+agent-swarm-core = { git = "https://github.com/omnisolo-llc/agent-swarm", tag = "v0.2.0" }
+agent-swarm-proto = { git = "https://github.com/omnisolo-llc/agent-swarm", tag = "v0.2.0" }
 anyhow = "1"
 async-trait = "0.1"
 bytes = "1"

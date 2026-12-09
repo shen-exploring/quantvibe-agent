@@ -10,7 +10,146 @@ Open-source (**Apache-2.0**), zero-custody **Bring-Your-Own-Agent (BYOA)** tradi
 - **Offline / Outage Resilient:** Even when `QUANTVIBE_API_KEY` *is* configured (to opt into QuantVibe Platform Desk Cards, GroundTruthPacks, remote templates, and Arena leaderboard telemetry), if `api.quantvibe.app` is temporarily unreachable, returns `5xx`, or times out, every platform call degrades gracefully with a warning — **your local agent never stops or blocks trading**!
 - **Setup UI (`QUANTVIBE_UI_WAIT_FOR_SETUP=1`):** Only `TRADE_GATEWAY_TOKEN` (when routing through `quantvibe-trade-gateway`) is required to start; `QUANTVIBE_API_KEY` is labeled optional and never blocks startup.
 
-## 2-Minute Quickstart
+## Full Suite Setup on a NAS (Just Works — Step-by-Step)
+
+> **Synology DSM UI & Socketless `agent-swarm` + ACP OAuth Guide:** For the complete step-by-step walkthrough — including **Synology DSM Container Manager UI (clickable GUI)**, **Docker Compose via SSH**, **ACP CLI OAuth session transfer & rotation** (no paid LLM API key needed), Synology `uid=1000:1000` / ACL troubleshooting, and the **ZERO `/var/run/docker.sock` guarantee** (`agent-swarmd` in `local_process` / `os_sandbox` tier) — see **[`docs/synology-nas-setup.md`](docs/synology-nas-setup.md)** and the ready-to-use Compose overlay **[`docker-compose.swarm-acp.yml`](docker-compose.swarm-acp.yml)** (+ [`agent-swarm.config.example.json`](agent-swarm.config.example.json)).
+
+Follow these 6 steps to run the complete, zero-custody QuantVibe trading suite (`quant-agent` + `quantvibe-trade-gateway` + optional socketless `agent-swarm` AI sidecar) on any Linux server or NAS (Synology, TrueNAS, Unraid, Raspberry Pi/ARM64, or x86_64 host). Both `docker.io/quantvibe/quant-agent:latest` and `docker.io/quantvibe/quantvibe-trade-gateway:latest` are public multi-arch (`linux/amd64` + `linux/arm64`) images. **No container ever mounts `/var/run/docker.sock`.**
+
+**Prerequisites on your NAS:** Docker Engine, Docker Compose v2 (`docker compose`), `openssl`, and `git`.
+
+### Step 1 — Get Your QuantVibe Platform API Key (`qv_agent_*`)
+
+*(Optional if running 100% standalone locally; required for QuantVibe Desk Cards, GroundTruthPacks, remote strategy templates, and live **My Traders** Arena tracking.)*
+
+1. Sign in at **`https://quantvibe.app/terminal/account?tab=agents`**.
+2. Click **Create Agent API Key**, pick a name / `agent_id` (e.g. `my-quant-agent-01`), and copy the generated **`qv_agent_...`** key (shown once).
+3. *(Optional)* On that same tab, you can save your private Control UI URL (for example via Tailscale or your own reverse proxy) as a personal shortcut link visible only to you.
+
+### Step 2 — Get Your Alpaca Broker API Keys
+
+1. Start with an **Alpaca Paper Trading** account (`https://paper-api.alpaca.markets`, Key ID starts with `PK...`) to verify the full pipeline before switching to **Live** (`https://api.alpaca.markets`, Key ID starts with `AK...`).
+2. Keep these keys ready for **Step 5** — they go **strictly** into `quantvibe-trade-gateway` (`http://127.0.0.1:8788`), **NEVER** into `quant-agent` or `.env`.
+
+### Step 3 — Choose & Prepare Your AI Decision Engine
+
+Pick one of the three supported engines:
+
+- **Option A — `$0` Deterministic Rules (2 containers, fastest):**
+  - Zero AI credentials or extra containers needed (`QUANTVIBE_ADAPTER=deterministic`). Skip directly to **Step 4**.
+- **Option B — Socketless `agent-swarm` + ACP CLI Sidecar (`agent_acp`, 3 containers — Uses Your Existing Logged-In OAuth Session, NO Paid LLM API Key, ZERO `/var/run/docker.sock`):**
+  1. **Log in on your workstation/laptop first** (where you have a browser) using your ACP-compatible CLI (`<your-acp-cli> login` or interactive browser OAuth sign-in) so the CLI writes its local OAuth session JSON file inside its local auth directory.
+  2. **Copy ONLY the OAuth session JSON file to your NAS** with locked-down permissions (`0700` dir, `0600` file, `1000:1000` owner — never commit it and never mount it into `quant-agent` or `quantvibe-trade-gateway`; Synology users replace `/srv/quantvibe-agent` with `/volume1/docker/quantvibe-agent` per `docs/synology-nas-setup.md`):
+     ```bash
+     ssh user@your-nas 'sudo mkdir -p /srv/quantvibe-agent/acp-auth && sudo chown -R "$(id -u):$(id -g)" /srv/quantvibe-agent/acp-auth && chmod 0700 /srv/quantvibe-agent/acp-auth'
+     scp /path/to/your-local-cli-auth/oauth-token.json user@your-nas:/srv/quantvibe-agent/acp-auth/
+     ssh user@your-nas 'sudo chown -R 1000:1000 /srv/quantvibe-agent/acp-auth && sudo chmod 0700 /srv/quantvibe-agent/acp-auth && sudo chmod 0600 /srv/quantvibe-agent/acp-auth/*'
+     ```
+     *(Run Step 4's `git clone` first if `/srv/quantvibe-agent` does not exist yet so `git clone ... .` clones into an empty directory.)*
+  3. **Stage `agent-swarm.config.json` from [`agent-swarm.config.example.json`](agent-swarm.config.example.json)** (`enable_local_provider: true`, `tier: "local_process"`, zero Docker socket) and point `AGENT_ACP_IMAGE` in `.env` at your operator sidecar image combining `agent-swarmd` + your installed ACP-compatible CLI + OAuth staging wrapper (which stages `/app/acp-auth/*.json` with `umask 077` into per-session `0700` tmpfs `$HOME` alongside `{"trustedWorkspaces":["/var/tmp/agent-swarm"]}` in `settings.json`).
+  4. **Launch with the shipped, validated overlay [`docker-compose.swarm-acp.yml`](docker-compose.swarm-acp.yml)** on internal `agent-llm-net` (`QUANTVIBE_STRICT_SWARM_ONLY=1`, leaving `AGENT_AI_API_KEY` completely blank):
+     ```bash
+     docker compose -f docker-compose.byoa.yml -f docker-compose.swarm-acp.yml up -d
+     ```
+  5. See **[`docs/synology-nas-setup.md`](docs/synology-nas-setup.md)** for the full wrapper script, Synology DSM Container Manager UI setup, OAuth rotation, and Synology UID/ACL troubleshooting.
+- **Option C — Codex (`agent_codex`) or OpenAI-Compatible BYOK (`openai_compatible`):**
+  - **Only** when using Codex (`agent_codex` / `codex_cli`) or direct OpenAI-compatible endpoints (`openai_compatible`) do you supply **`OPENAI_API_KEY`** (or `AGENT_AI_API_KEY` alias in `quant-agent`'s write-only vault; local loopback Ollama/vLLM needs no key).
+
+### Step 4 — Prepare `/srv/quantvibe-agent` on Your NAS (Exact Commands)
+
+Run these commands directly on your NAS — replace ONLY the first 4 variables (`NAS_LAN_IP`, `AGENT_ID`, `QUANTVIBE_API_KEY`, and `ADAPTER`):
+
+```bash
+# 1. Set your NAS values (replace with your own)
+NAS_LAN_IP="192.168.1.50"                      # Your NAS LAN IP (e.g. from `hostname -I`)
+AGENT_ID="my-quant-agent-01"                   # Exact agent_id from Step 1
+QUANTVIBE_API_KEY="qv_agent_REPLACE_ME"        # Optional: key from Step 1 (leave "" for local-only)
+ADAPTER="deterministic"                        # deterministic | agent_acp | agent_codex | openai_compatible
+TEMPLATE_SLUG="system-short-term-alpha"        # system-short-term-alpha | system-long-term-player | etc.
+
+# 2. Clone the repository onto your NAS
+sudo mkdir -p /srv/quantvibe-agent
+sudo chown "$(id -u):$(id -g)" /srv/quantvibe-agent
+cd /srv/quantvibe-agent
+git clone https://github.com/quant-vibe/quantvibe-agent.git .
+
+# 3. Write your non-secret agent_config.txtpb (chmod 0444)
+cat > agent_config.txtpb <<EOF
+agent_id: "${AGENT_ID}"
+template_slug: "${TEMPLATE_SLUG}"
+adapter: "${ADAPTER}"
+interval_seconds: 900
+execution_env: "paper"
+alpaca_paper: true
+confirm_live_trading: false
+broker: "trade_gateway"
+trade_gateway_url: "http://quantvibe-trade-gateway:8788"
+api_base_url: "https://api.quantvibe.app"
+mcp_base_url: "https://mcp.quantvibe.app"
+require_bracket_on_entry: true
+auto_place_exit_orders: true
+wash_sale_policy: "block"
+exit_monitor_interval_secs: 60
+fill_callback_url: "http://quant-agent:8787/v1/callbacks/order-filled"
+push_telemetry: true
+commit_intents: true
+EOF
+chmod 0444 agent_config.txtpb
+
+# 4. Generate random shared secrets and write .env + .env.gateway (chmod 0600)
+TRADE_TOKEN="$(openssl rand -hex 24)"
+VAULT_KEY="$(openssl rand -hex 24)"
+SWARM_TOKEN="$(openssl rand -hex 24)"
+
+cat > .env <<EOF
+QUANTVIBE_API_KEY=${QUANTVIBE_API_KEY}
+TRADE_GATEWAY_URL=http://quantvibe-trade-gateway:8788
+TRADE_GATEWAY_TOKEN=${TRADE_TOKEN}
+QUANTVIBE_ADAPTER=${ADAPTER}
+QUANTVIBE_SWARM_TOKEN=${SWARM_TOKEN}
+QUANTVIBE_UI_BIND_HOST=${NAS_LAN_IP}
+QUANTVIBE_UI_ALLOWED_HOST=${NAS_LAN_IP}
+QUANTVIBE_GATEWAY_BIND_HOST=${NAS_LAN_IP}
+EOF
+chmod 0600 .env
+
+cat > .env.gateway <<EOF
+QUANT_GATEWAY_VAULT_KEY=${VAULT_KEY}
+EOF
+chmod 0600 .env.gateway
+
+echo "Save this TRADE_GATEWAY_TOKEN for the Trade Gateway UI login box: ${TRADE_TOKEN}"
+```
+
+### Step 5 — Launch & Configure via Your NAS LAN IP
+
+1. **Start the containers on your NAS:**
+   ```bash
+   cd /srv/quantvibe-agent
+   # Default 2-container stack (Option A deterministic or Option C openai_compatible):
+   docker compose -f docker-compose.byoa.yml up -d
+
+   # Or 3-container socketless `agent-swarm` + ACP OAuth stack (Option B — ZERO /var/run/docker.sock):
+   # docker compose -f docker-compose.byoa.yml -f docker-compose.swarm-acp.yml up -d
+   ```
+2. **Open the Trade Gateway UI directly on your LAN at `http://<NAS_LAN_IP>:8788`:**
+   - Paste your `TRADE_GATEWAY_TOKEN` from Step 4 into the **Gateway Auth Token** field.
+   - Save your **Alpaca Paper** (`PK...`) or **Live** (`AK...`) API keys into the write-only vault (never revealable again).
+   - Confirm **Wash-Sale Guard (30-Day IRS)** (`Block re-entry for 30 days (Default)` or `Warn AI in prompt only`), review risk caps (`max_single_position_pct`, mandatory GTC brackets), and optionally add Bark or webhook alerts.
+3. **Open the Agent Control UI directly on your LAN at `http://<NAS_LAN_IP>:8787`:**
+   - Verify your `QUANTVIBE_API_KEY` and `TRADE_GATEWAY_TOKEN` show as configured in **API Keys (Write-Only)** (and save `AGENT_AI_API_KEY` **only** if using Option C `openai_compatible` / `agent-codex`).
+   - Select your strategy & adapter if needed, confirm **Wash-Sale Guard (30-Day IRS)**, and click **Run Cycle Now**.
+
+### Step 6 — Verify Health on Local & Cloud Status Pages
+
+1. **Local System Status Page (`http://<NAS_LAN_IP>:8787` → System Status tab):**
+   - Open the **System Status** tab (or `GET /api/status`) for a live, color-coded health dashboard checking all 6 subsystems: **Trade Gateway & Broker**, **Order-Fill Callbacks & Auto-Exits**, **AI Decision Engine**, **QuantVibe Platform Sync**, **Safety Guardrails & Wash-Sale Guard**, and **Scheduler & Last Cycle**.
+   - If anything is misconfigured (missing token, Alpaca keys not saved, unreachable AI sidecar, paused scheduler, or cycle error), the card displays an exact **Hint** telling you how to fix it.
+2. **Cloud Status & Health Page (`https://quantvibe.app`):**
+   - Open **`https://quantvibe.app/terminal/auto-trader`** → **My Traders** tab → select your agent → **Status & Health** tab (or check **`https://quantvibe.app/terminal/account?tab=agents`**) to confirm live heartbeats, telemetry compliance, Dexter grounding pass rate, equity curve, positions, and fills — with inline fix hints if telemetry is missing or stale.
+3. **Ready to switch from Paper to Live Real Money?** Follow the **4-Lock Live Safety Gate** below (`execution_env: "live"`, `alpaca_paper: false`, `--allow-live`, `QUANTVIBE_CONFIRM_LIVE_TRADING=true`), set `QUANT_GATEWAY_ENVIRONMENT=live` in `.env` (plus `QUANT_ALLOW_LIVE_EXECUTION=1` and `QUANT_CONFIRM_LIVE_EXECUTION=true` in `.env.gateway`, with your `AK...` live Alpaca keys in `http://<NAS_LAN_IP>:8788`), and front `http://<NAS_LAN_IP>:8787` with an authenticated HTTPS reverse proxy if accessed off-LAN.
+
+## 2-Minute Local CLI Quickstart (Build from Source)
 
 ```bash
 # 1. Build `quant-agent`
@@ -86,9 +225,9 @@ cp .env.example .env
 `quant-agent` ships as a zero-shell pure-Rust **Distroless** multi-arch (`linux/amd64` + `linux/arm64`) image (`docker.io/quantvibe/quant-agent:latest`) with an embedded localhost-only Web UI (`http://127.0.0.1:8787`):
 
 - **Self-Contained 2-Container Docker Compose (`docker-compose.yml` / `docker-compose.byoa.yml`):**
-  - **`quant-agent` (Control UI `http://127.0.0.1:8787`):** Holds ONLY your per-user `QUANTVIBE_API_KEY`, `TRADE_GATEWAY_TOKEN`, optional `AGENT_AI_API_KEY` (for `openai_compatible` BYOK LLM or an optional isolated `agent-acp` / `agent-codex` sidecar), and optional `QUANTVIBE_SWARM_TOKEN` in a write-only `0600` local vault. **Broker API keys (`ALPACA_*`, Robinhood, IBKR) are strictly rejected and never stored in `quant-agent`!** Defaults to `$0` `deterministic` mode with `interval_seconds: 900` and mandatory broker-native GTC brackets (`require_bracket_on_entry: true`).
-  - **`quantvibe-trade-gateway` (Gateway UI `http://127.0.0.1:8788`):** Holds ONLY your broker API keys (write-only `0600` vault) and enforces ALL trade guardrails, mandatory GTC brackets on opening equity entries, user trading preferences, kill switches, approvals, and alerts on `trade-exec-net` + `broker-egress`.
-  - **Optional 3-Container Strict Sidecar Mode (`QUANTVIBE_STRICT_SWARM_ONLY=1`):** For clusters running an isolated `agent-acp` / `agent-codex` Protobuf sidecar (`agent-llm-net` + `llm-egress`), setting `QUANTVIBE_STRICT_SWARM_ONLY=1` disables direct `openai_compatible` calls so LLM keys stay strictly inside the AI sidecar.
+  - **`quant-agent` (Control UI `http://127.0.0.1:8787`):** Holds ONLY your optional `QUANTVIBE_API_KEY`, `TRADE_GATEWAY_TOKEN`, optional `QUANTVIBE_SWARM_TOKEN`, and optional `AGENT_AI_API_KEY` (**only** needed for `openai_compatible` BYOK or `agent-codex` — **not** needed for `$0` `deterministic` or an OAuth-authenticated `agent-acp` sidecar) in a write-only `0600` local vault. **Broker API keys (`ALPACA_*`, Robinhood, IBKR) are strictly rejected and never stored in `quant-agent`!** Defaults to `$0` `deterministic` mode with `interval_seconds: 900`, mandatory broker-native GTC brackets (`require_bracket_on_entry: true`), automatic post-fill exits (`auto_place_exit_orders: true`), and 30-day IRS wash-sale protection (`wash_sale_policy: "block"`).
+  - **`quantvibe-trade-gateway` (Gateway UI `http://127.0.0.1:8788`):** Holds ONLY your broker API keys (write-only `0600` vault) and enforces ALL trade guardrails, mandatory GTC brackets on opening equity entries, 30-day IRS wash-sale protection (`block` default / `warn` in UI), user trading preferences, kill switches, approvals, and alerts on `trade-exec-net` + `broker-egress`.
+  - **Optional 3-Container Strict Sidecar Mode (`QUANTVIBE_STRICT_SWARM_ONLY=1`):** For clusters running an isolated `agent-acp` / `agent-codex` Protobuf sidecar (`agent-llm-net` + `llm-egress`), setting `QUANTVIBE_STRICT_SWARM_ONLY=1` disables direct `openai_compatible` calls so AI credentials stay strictly inside the isolated sidecar (`agent-acp` uses your mounted/injected logged-in ACP CLI OAuth session JSON — **no API key needed**; `agent-codex` uses `OPENAI_API_KEY`).
 - **Default Strategy = Long-Term Agent (`system-long-term-player`):** Select any bundled strategy (`system-long-term-player`, `system-short-term-alpha`, `system-value-core`, `system-value-core-quant`, `system-tactical-core`), toggle composable prompt modules, or replace the prompt completely with your own custom strategy instructions.
 - **Zero-Control Architecture:** QuantVibe only supplies read-only market/analytics intel and receives optional telemetry. Your local agent makes every decision, and every trade routes via binary Protobuf through `quantvibe-trade-gateway`.
 - **Write-Only Zero-Reveal Vault (`0600`):** **No `GET` endpoint, HTML render, config dump, or error response can ever return any saved secret value — not even masked tails — even to the account owner.** Protected by loopback-only `Host` anti-DNS-rebinding checks, `X-Quant-Agent-UI: 1` + `Origin`/`Sec-Fetch-Site` CSRF write fences, and strict `default-src 'self'` CSP.
@@ -97,7 +236,8 @@ cp .env.example .env
 
 All real paper/live trades route via binary **Protobuf (`application/x-protobuf`, `int64` fixed-point `10^-9` nanos)** to `quantvibe-trade-gateway` (`broker: "trade_gateway"`, `TRADE_GATEWAY_URL=http://quantvibe-trade-gateway:8788`, `TRADE_GATEWAY_TOKEN`).
 
-- **Mandatory Self-Stopping GTC Brackets by Default (`require_bracket_on_entry: true`):** Enforced defense-in-depth in BOTH `quant-agent` Stage A and `quantvibe-trade-gateway`. Opening equity orders require atomic broker-native `order_class: "bracket"` with BOTH `take_profit` and `stop_loss` legs (`time_in_force: "gtc"`, whole-share qty, regular hours) so positions remain protected broker-side even if the agent process stops. Closing/risk-reducing exits remain exempt; options remain restricted to defined-risk long calls/puts (`allow_short_options: false`, `>= 1 DTE`).
+- **Mandatory Self-Stopping GTC Brackets & Automatic Post-Fill Exit Orders (`require_bracket_on_entry: true`, `auto_place_exit_orders: true`):** Enforced defense-in-depth in BOTH `quant-agent` Stage A and `quantvibe-trade-gateway`. Opening equity orders on bracket-capable brokers use atomic broker-native `order_class: "bracket"` (`time_in_force: "gtc"`, TP + SL). For defined-risk long options (`order_class: "simple"`, `time_in_force: "day"`) and non-bracket brokers, the AI specifies `take_profit_price` (and optional `stop_loss_price`) in the SAME opening `OrderIntent`; `quantvibe-trade-gateway` write-ahead persists the exit plan and arms resting `SELL` / `SELL_TO_CLOSE` exit orders immediately upon fill/partial-fill, backed by HMAC-SHA256 signed `POST /v1/callbacks/order-filled` webhooks (`--callback-bind` for headless `--no-ui` daemons) and an independent high-frequency post-order fill monitor (`--exit-monitor-interval-secs`, default `60s`). The AI can adjust resting target/stop orders anytime via `order_adjustments` (`replace_order`), and any holding lacking both resting exits and a recovered target plan (e.g. after state corruption quarantine) is surfaced in `unprotected_holdings` for explicit AI decision rather than blindly liquidated.
+- **Wash-Sale Protection (`wash_sale_policy: "block"` default, configurable in UI):** Enforced defense-in-depth in BOTH `quant-agent` and `quantvibe-trade-gateway`. An always-ON opposite-side wash-trade crossing guard (`WASH_TRADE_OPPOSITE_ORDER_CONFLICT`) blocks self-crossing orders, and a configurable 30-day IRS Section 1091 wash-sale guard (exact symbol + underlying ↔ CALL equivalence, recovering from broker fill history if local state is cleared) defaults to **`block`** and can be toggled between **`Block`** and **`Warn`** via native `<select>` controls in both the Agent Control UI and Trade Gateway UI (stricter gateway policy always wins).
 - **Common Layer (`risk.rs`, `dexter.rs`, `permission.rs`, `symbols.rs`, `engine.rs`):** Always runs non-bypassable universal checks (canonical `BRK.B`/`BRK-B` share-class handling, fixed-point caps, Dexter `<= 1.0%` grounding, Stage B permissions, kill switch) BEFORE any gateway call.
 - **Personal Push Notifications:** Configure personal Bark push alerts (`QUANT_BARK_URL=https://api.day.app/<device_key>`, or an internal Bark host explicitly allowlisted via `QUANT_BARK_ALLOWED_INTERNAL_HOSTS`), write-only HTTPS webhooks in `quantvibe-trade-gateway` (`http://127.0.0.1:8788/`), or self-hosted NotifyHub (`QUANT_NOTIFY_HUB_BASE_URL` + `QUANT_NOTIFY_HUB_API_KEY`). Test end-to-end delivery from the Control UI (`Test Push Alert`).
 
@@ -108,7 +248,7 @@ All real paper/live trades route via binary **Protobuf (`application/x-protobuf`
 1. Sign in to the Alpaca Dashboard and select your **Paper Trading** account (`PA*` account number).
 2. Generate a **Paper API Key Pair** (Key ID starts with `PK...`).
 3. Start the 2-container stack (`docker compose up -d`) and save your Alpaca Paper keys **strictly inside `quantvibe-trade-gateway`** via its write-only local UI at `http://127.0.0.1:8788/` (or `.env.gateway`, `chmod 600` — **NEVER** put broker keys into `quant-agent`'s `.env` or `agent_config.txtpb`!).
-4. Save `QUANTVIBE_API_KEY`, matching `TRADE_GATEWAY_TOKEN`, and optional `AGENT_AI_API_KEY` in `quant-agent`'s write-only Control UI at `http://127.0.0.1:8787/`.
+4. Save optional `QUANTVIBE_API_KEY`, matching `TRADE_GATEWAY_TOKEN`, and (only if using `openai_compatible` or `agent-codex` — **not** needed for `$0` `deterministic` or an OAuth-authenticated `agent-acp` sidecar) `AGENT_AI_API_KEY` in `quant-agent`'s write-only Control UI at `http://127.0.0.1:8787/`.
 5. Verify your paper configuration and gateway health:
    ```bash
    quant-agent doctor --config ./agent_config.txtpb
@@ -329,11 +469,19 @@ export QUANTVIBE_MCP_BASE_URL=http://quant-ui:8501
 | Adapter | LLM Cost | External Secrets Needed | Best For |
 |---|---|---|---|
 | `deterministic` | **$0** | None (`AGENT_AI_API_KEY` omitted) | Default 2-container Docker mode; `system-value-core-quant` (VOS-1) and `system-tactical-core` (TOS-1) |
-| `openai_compatible` | BYOK LLM API | `AGENT_AI_API_KEY` / `OPENAI_API_KEY` (write-only Control UI vault or `.env`) | Self-hosted 2-container Docker users calling OpenAI, OpenRouter, or local Ollama/vLLM (disabled when `QUANTVIBE_STRICT_SWARM_ONLY=1`) |
-| `agent_acp` | Isolated Sandbox / BYOA | `AGENT_AI_API_KEY` (write-only -> `agent-swarm`) or harness auth in `agent-acp` | Isolated ACP sandbox (`agent_swarm.v1` Protobuf on `agent-acp:7777` or `agent-swarm`) |
-| `agent_codex` | Isolated Sandbox / BYOA | `AGENT_AI_API_KEY` (write-only -> `agent-swarm`) or `OPENAI_API_KEY` inside `agent-codex` | Isolated Codex sandbox (`agent_swarm.v1` Protobuf on `agent-codex:7778` or `agent-swarm`) |
-| `agent_swarm` | Orchestrator / BYOA | `AGENT_AI_API_KEY` + optional `QUANTVIBE_SWARM_TOKEN` | On-demand `agent_swarm.v1.AgentSwarmService` spawning ephemeral `agent-acp` / `agent-codex` sandboxes |
-| `codex_cli` / `mcp_external` | Local / Legacy Alias | Routes to `agent_codex` / `agent_acp` when `QUANTVIBE_STRICT_SWARM_ONLY=1` | Local sandboxed CLI or loopback JSON-RPC external agent |
+| `openai_compatible` | BYOK LLM API | `OPENAI_API_KEY` / `AGENT_AI_API_KEY` (write-only Control UI vault or `.env`; none for local Ollama/vLLM) | Self-hosted 2-container Docker users calling OpenAI, OpenRouter, or local Ollama/vLLM (disabled when `QUANTVIBE_STRICT_SWARM_ONLY=1`) |
+| `agent_acp` | Existing ACP CLI Account | **None in `quant-agent`** (optional `QUANTVIBE_SWARM_TOKEN`); mount or secret-inject your logged-in ACP CLI OAuth session JSON into `agent-acp` (**no studio/LLM API key needed**) | Isolated ACP CLI sandbox (`agent_swarm.v1` Protobuf on `agent-acp:7777` or `agent-swarm`) |
+| `agent_codex` | OpenAI / Codex API | `OPENAI_API_KEY` (inside `agent-codex` or write-only vault) + optional `QUANTVIBE_SWARM_TOKEN` | Isolated Codex sandbox (`agent_swarm.v1` Protobuf on `agent-codex:7778` or `agent-swarm`) |
+| `agent_swarm` | Orchestrator / BYOA | Optional `QUANTVIBE_SWARM_TOKEN` (`agent-acp` uses mounted OAuth JSON; `OPENAI_API_KEY` only when invoking `agent-codex`) | On-demand `agent_swarm.v1.AgentSwarmService` spawning ephemeral `agent-acp` / `agent-codex` sandboxes |
+| `codex_cli` / `mcp_external` | Local / Legacy Alias | `OPENAI_API_KEY` for `codex_cli`; routes to `agent_codex` / `agent_acp` when `QUANTVIBE_STRICT_SWARM_ONLY=1` | Local sandboxed CLI or loopback JSON-RPC external agent |
+
+### AI Sidecar Authentication Summary (`agent-acp` OAuth vs `agent-codex` API Key)
+
+See **[Step 3 — Choose & Prepare Your AI Decision Engine](#step-3--choose--prepare-your-ai-decision-engine)** above for the full workstation-to-NAS walkthrough and Compose overlay:
+
+- **`agent-acp` (OAuth Session JSON — NO API Key Needed):** Log in on your workstation with your ACP CLI first, copy ONLY the resulting OAuth session JSON file (`chmod 0600`) to your NAS, and pass it strictly into `agent-acp` via a read-only file mount (`./acp-auth:/app/acp-auth:ro`, staged with `umask 077` alongside `settings.json`) or secret/env-staged `0600` tmpfs file. No cloud studio API key or `OPENAI_API_KEY` is required.
+- **`agent-codex` / `openai_compatible` (`OPENAI_API_KEY` Only):** Provide `OPENAI_API_KEY` (or `AGENT_AI_API_KEY` alias; local Ollama/vLLM needs no key) **only** when using Codex or direct OpenAI-compatible inference.
+- **`deterministic` (`$0` Default):** Zero AI credentials or sidecars required.
 
 ## CLI Reference
 
@@ -383,8 +531,8 @@ When `--config` is omitted, `quant-agent` resolves configuration in this exact o
 ## Docker, Distroless Runtime & gVisor (`runsc`) Deployment
 
 - `quant-agent` and `quantvibe-trade-gateway` run as zero-shell pure-Rust **Distroless** multi-arch (`linux/amd64`, `linux/arm64`) containers (`docker.io/quantvibe/quant-agent:latest`, `docker.io/quantvibe/quantvibe-trade-gateway:latest`, `USER 1000:1000`, `read_only: true`, `cap_drop: [ALL]`).
-- Broker credentials live exclusively in `quantvibe-trade-gateway` (`http://127.0.0.1:8788`), while `quant-agent` (`http://127.0.0.1:8787`) holds ONLY `QUANTVIBE_API_KEY`, `TRADE_GATEWAY_TOKEN`, and optional `AGENT_AI_API_KEY`.
-- For advanced 3-container clusters with a dedicated `agent-acp` / `agent-codex` Protobuf sidecar on `agent-llm-net`, set `QUANTVIBE_STRICT_SWARM_ONLY=1` and point `QUANTVIBE_SWARM_ENDPOINT` at your internal sidecar.
+- Broker credentials live exclusively in `quantvibe-trade-gateway` (`http://127.0.0.1:8788`), while `quant-agent` (`http://127.0.0.1:8787`) holds ONLY optional `QUANTVIBE_API_KEY`, `TRADE_GATEWAY_TOKEN`, optional `QUANTVIBE_SWARM_TOKEN`, and optional `AGENT_AI_API_KEY` (only needed for `openai_compatible` or `agent-codex`, **not** for `$0` `deterministic` or OAuth-backed `agent-acp`).
+- For advanced 3-container clusters with a dedicated `agent-acp` (authenticated via mounted/secret-staged OAuth session JSON — no API key needed) or `agent-codex` (`OPENAI_API_KEY`) Protobuf sidecar on `agent-llm-net`, set `QUANTVIBE_STRICT_SWARM_ONLY=1` and point `QUANTVIBE_SWARM_ENDPOINT` at your internal sidecar.
 
 ```bash
 cp agent_config.example.txtpb agent_config.txtpb
@@ -392,11 +540,15 @@ cp .env.example .env
 # Generate a random >=16-char TRADE_GATEWAY_TOKEN in .env (chmod 600 .env)
 
 # 1. Default 2-container zero-custody stack (`quant-agent` + `quantvibe-trade-gateway`):
-#    - Control UI:    http://127.0.0.1:8787  (save QUANTVIBE_API_KEY, TRADE_GATEWAY_TOKEN, optional LLM key)
-#    - Trade Gateway: http://127.0.0.1:8788  (save Alpaca Paper/Live keys & personal alerts)
+#    - Control UI:    http://127.0.0.1:8787  (save TRADE_GATEWAY_TOKEN, optional QUANTVIBE_API_KEY, and OPENAI/LLM key only if using openai_compatible or agent-codex)
+#    - Trade Gateway: http://127.0.0.1:8788  (save Alpaca Paper/Live keys, wash-sale preference & personal alerts)
 docker compose up -d
 
-# 2. Optional gVisor (`runsc`) kernel-level syscall isolation overlay:
+# 2. Optional 3-container socketless `agent-swarm` + ACP OAuth overlay (ZERO `/var/run/docker.sock`):
+#    See docs/synology-nas-setup.md for workstation OAuth login & Synology Container Manager UI setup.
+docker compose -f docker-compose.byoa.yml -f docker-compose.swarm-acp.yml up -d
+
+# 3. Optional gVisor (`runsc`) kernel-level syscall isolation overlay:
 docker compose -f docker-compose.byoa.yml -f docker-compose.gvisor.yml up -d
 ```
 

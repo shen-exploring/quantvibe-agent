@@ -166,6 +166,14 @@
     )}:${pad(date.getMinutes())}`;
   }
 
+  function fmtScheduleMode(raw) {
+    const key = String(raw || "23_5").trim().toLowerCase();
+    if (key === "23_5") return "Extended (23/5)";
+    if (key === "24_5_ats") return "Continuous (24/5 ATS)";
+    if (key === "legacy_16h") return "Extended (16h)";
+    return key.replace(/_/g, " ");
+  }
+
   function setTab(tabName, moveFocus) {
     const buttons = document.querySelectorAll(".tab-btn");
     const panels = document.querySelectorAll(".tab-panel");
@@ -263,7 +271,7 @@
       const ms = state.market_session || null;
       if (ms && ms.session_phase) {
         const phase = String(ms.session_phase).toLowerCase();
-        const mode = ms.schedule_mode || (state.config && state.config.schedule_mode) || "23_5";
+        const mode = fmtScheduleMode(ms.schedule_mode || (state.config && state.config.schedule_mode) || "23_5");
         if (phase === "regular") {
           msBadge.textContent = `REGULAR (${mode})`;
           msBadge.className = "pill pill-ok";
@@ -376,11 +384,16 @@
         : prefs.approval_threshold_usd != null
         ? `Approval > ${fmtUsd(prefs.approval_threshold_usd)}`
         : "Approval: Policy-gated";
+      const washSaleLabel = String(prefs.wash_sale_policy || "block").toLowerCase() === "warn"
+        ? "Wash-Sale: WARN"
+        : String(prefs.wash_sale_policy || "block").toLowerCase() === "off"
+        ? "Wash-Sale: OFF"
+        : "Wash-Sale: BLOCK (30d)";
       prefsEl.textContent = `Max Order: ${fmtUsd(prefs.max_order_notional)} • Max Pos: ${fmtPct(
         prefs.max_single_position_pct * 100
       )} • Max Daily Loss: ${fmtUsd(prefs.max_daily_loss)} • Max Orders/Day: ${
         prefs.max_orders_per_day
-      } • ${approvalNote} • Enabled: ${flags.join(", ") || "None"}${allowed}${blocked}`;
+      } • ${washSaleLabel} • ${approvalNote} • Enabled: ${flags.join(", ") || "None"}${allowed}${blocked}`;
       if (!dirtyForms) {
         const setVal = (id, v) => {
           const el = $(id);
@@ -394,6 +407,7 @@
         setVal("gw-pref-max-pos-pct", Math.round((prefs.max_single_position_pct || 0) * 100));
         setVal("gw-pref-max-daily-loss", prefs.max_daily_loss);
         setVal("gw-pref-max-orders-day", prefs.max_orders_per_day);
+        setVal("gw-pref-wash-sale-policy", String(prefs.wash_sale_policy || "block").toLowerCase() === "warn" ? "warn" : "block");
         setChk("gw-pref-allow-short", prefs.allow_short_equity);
         setChk("gw-pref-allow-options", prefs.allow_options);
         setChk("gw-pref-allow-extended", prefs.allow_extended_hours);
@@ -482,7 +496,7 @@
       const ms = state.market_session || null;
       if (ms && ms.session_phase) {
         msEl.textContent = ms.label || String(ms.session_phase).toUpperCase();
-        const mode = ms.schedule_mode || cfg.schedule_mode || "23_5";
+        const mode = fmtScheduleMode(ms.schedule_mode || cfg.schedule_mode || "23_5");
         const caps = [];
         if (ms.can_trade_equities) caps.push("Equities");
         if (ms.can_trade_options) caps.push("Options");
@@ -491,7 +505,7 @@
         msSubEl.textContent = `Mode: ${mode} • ${capsText}${nextNote}`;
       } else {
         msEl.textContent = "—";
-        msSubEl.textContent = `Mode: ${cfg.schedule_mode || "23_5"}`;
+        msSubEl.textContent = `Mode: ${fmtScheduleMode(cfg.schedule_mode || "23_5")}`;
       }
     }
   }
@@ -793,6 +807,11 @@
       cfg.effective_require_bracket_on_entry,
       true
     );
+    const wsSel = $("risk-wash-sale-policy");
+    if (wsSel) {
+      const effWs = String(r.wash_sale_policy || cfg.effective_wash_sale_policy || "block").toLowerCase();
+      wsSel.value = effWs === "warn" ? "warn" : "block";
+    }
   }
 
   function updateTemplateDesc(state, slug) {
@@ -984,6 +1003,7 @@
       allow_market_orders: $("risk-allow-market").checked,
       allow_extended_hours: $("risk-allow-ext").checked,
       require_bracket_on_entry: $("risk-require-bracket").checked,
+      wash_sale_policy: ($("risk-wash-sale-policy") && $("risk-wash-sale-policy").value) || "block",
     };
     const selectedAdapter = $("cfg-adapter").value;
     const payload = {
@@ -1057,12 +1077,125 @@
     }
   }
 
+  function renderDiagnostics(state) {
+    const diag = state && state.diagnostics;
+    const tabPill = $("tab-status-pill");
+    const overallBadge = $("status-overall-badge");
+    const summaryEl = $("status-summary-text");
+    const checkedEl = $("status-checked-at");
+    const grid = $("status-checks-grid");
+    const strip = $("overview-health-strip");
+    const stripTitle = $("overview-health-title");
+    const stripSummary = $("overview-health-summary");
+    if (!diag) return;
+
+    const overall = String(diag.overall || "unknown").toLowerCase();
+    const overallMeta =
+      overall === "healthy"
+        ? { text: "HEALTHY", short: "OK", cls: "pill pill-ok", stripCls: "callout callout-warn hidden" }
+        : overall === "degraded"
+        ? { text: "DEGRADED", short: "WARN", cls: "pill pill-warn", stripCls: "callout callout-warn" }
+        : overall === "setup_required"
+        ? { text: "SETUP REQUIRED", short: "SETUP", cls: "pill pill-warn", stripCls: "callout callout-warn" }
+        : { text: "NEEDS ATTENTION", short: "ERR", cls: "pill pill-danger", stripCls: "callout callout-danger" };
+
+    if (tabPill) {
+      tabPill.textContent = overallMeta.short;
+      tabPill.className = overallMeta.cls;
+    }
+    if (overallBadge) {
+      overallBadge.textContent = overallMeta.text;
+      overallBadge.className = overallMeta.cls;
+    }
+    if (summaryEl) {
+      summaryEl.textContent = diag.summary || "Live diagnostics updated.";
+    }
+    if (checkedEl) {
+      checkedEl.textContent = diag.checked_at_utc
+        ? `Checked: ${fmtShortTime(diag.checked_at_utc)}`
+        : "Checked: just now";
+    }
+    const cloudSyncEl = $("status-cloud-sync-at");
+    if (cloudSyncEl && state && state.cloud_config_sync) {
+      const cs = state.cloud_config_sync;
+      if (cs.last_synced_at_utc) {
+        cloudSyncEl.textContent = `Cloud Config Sync: ${fmtShortTime(cs.last_synced_at_utc)}`;
+      } else if (cs.last_error) {
+        cloudSyncEl.textContent = "Cloud Config Sync: error (retry)";
+      } else {
+        cloudSyncEl.textContent = "Cloud Config Sync: pending";
+      }
+    }
+    if (strip) {
+      strip.className = overallMeta.stripCls;
+      if (stripTitle) stripTitle.textContent = `System Status: ${overallMeta.text}`;
+      if (stripSummary) {
+        const rawSummary = diag.summary || "";
+        stripSummary.textContent = rawSummary.replace(
+          /\b(?:see|review) hints below\.?/i,
+          "see System Status tab."
+        );
+      }
+    }
+    if (!grid) return;
+
+    const checks = Array.isArray(diag.checks) ? diag.checks : [];
+    const nodes = checks.map((chk) => {
+      const card = document.createElement("article");
+      const st = String(chk.status || "info").toLowerCase();
+      card.className = `status-check-card status-check-${st}`;
+
+      const head = document.createElement("div");
+      head.className = "status-check-head";
+
+      const title = document.createElement("h3");
+      title.className = "status-check-title";
+      title.textContent = chk.title || chk.id || "Check";
+
+      const badge = document.createElement("span");
+      if (st === "ok") {
+        badge.className = "pill pill-ok";
+        badge.textContent = "OK";
+      } else if (st === "warn") {
+        badge.className = "pill pill-warn";
+        badge.textContent = "WARN";
+      } else if (st === "error") {
+        badge.className = "pill pill-danger";
+        badge.textContent = "ERROR";
+      } else {
+        badge.className = "pill pill-accent";
+        badge.textContent = "INFO";
+      }
+      head.appendChild(title);
+      head.appendChild(badge);
+      card.appendChild(head);
+
+      const detail = document.createElement("p");
+      detail.className = "status-check-detail";
+      detail.textContent = chk.detail || "—";
+      card.appendChild(detail);
+
+      if (chk.hint) {
+        const hint = document.createElement("p");
+        hint.className = "status-check-hint";
+        const strong = document.createElement("strong");
+        strong.textContent = "Hint: ";
+        hint.appendChild(strong);
+        hint.appendChild(document.createTextNode(String(chk.hint)));
+        card.appendChild(hint);
+      }
+      return card;
+    });
+    grid.replaceChildren(...nodes);
+  }
+
   async function refreshState(forceForms, forceSecrets) {
     if (forceForms) dirtyForms = false;
     try {
       const state = await apiGet("/api/state");
       currentState = state;
       renderHeader(state);
+      renderDiagnostics(state);
       renderKpis(state);
       renderApprovals(state);
       renderPositions(state);
@@ -1100,6 +1233,44 @@
     });
 
     $("btn-goto-keys").addEventListener("click", () => setTab("keys", true));
+    const openStatusBtn = $("btn-open-status");
+    if (openStatusBtn) {
+      openStatusBtn.addEventListener("click", () => setTab("status", true));
+    }
+    const syncCloudBtn = $("btn-sync-config-cloud");
+    if (syncCloudBtn) {
+      syncCloudBtn.addEventListener("click", async () => {
+        syncCloudBtn.disabled = true;
+        try {
+          const res = await apiMutate("POST", "/api/control/sync-config", {});
+          if (res && res.synced) {
+            showToast("Local configuration synced to QuantVibe Cloud UI.", false);
+          } else {
+            showToast((res && res.message) || "Cloud config sync skipped.", false);
+          }
+          await refreshState(false);
+        } catch (err) {
+          showToast(`Cloud config sync failed: ${err.message}`, true);
+        } finally {
+          syncCloudBtn.disabled = false;
+        }
+      });
+    }
+    const recheckStatusBtn = $("btn-recheck-status");
+    if (recheckStatusBtn) {
+      recheckStatusBtn.addEventListener("click", async () => {
+        recheckStatusBtn.disabled = true;
+        try {
+          const diag = await apiGet("/api/status");
+          renderDiagnostics({ diagnostics: diag });
+          showToast("Health checks refreshed.", false);
+        } catch (err) {
+          showToast(`Status refresh failed: ${err.message}`, true);
+        } finally {
+          recheckStatusBtn.disabled = false;
+        }
+      });
+    }
     $("btn-refresh").addEventListener("click", () => refreshState(false));
 
     $("btn-run-now").addEventListener("click", async () => {
@@ -1112,20 +1283,28 @@
       }
     });
 
-    $("btn-pause-toggle").addEventListener("click", async () => {
+    const pauseBtn = $("btn-pause-toggle");
+    pauseBtn.addEventListener("click", async () => {
+      if (pauseBtn.disabled) return;
       const paused = currentState && currentState.paused;
       const endpoint = paused ? "/api/control/resume" : "/api/control/pause";
+      pauseBtn.disabled = true;
       try {
         await apiMutate("POST", endpoint, {});
         showToast(paused ? "Scheduler resumed." : "Scheduler paused.", false);
         await refreshState(false);
       } catch (err) {
         showToast(err.message, true);
+      } finally {
+        pauseBtn.disabled = false;
       }
     });
 
-    $("btn-kill-toggle").addEventListener("click", async () => {
+    const killBtn = $("btn-kill-toggle");
+    killBtn.addEventListener("click", async () => {
+      if (killBtn.disabled) return;
       const active = currentState && currentState.kill_switch_active;
+      killBtn.disabled = true;
       try {
         const res = await apiMutate("POST", "/api/control/kill-switch", { active: !active });
         const gwNote = res.gateway_synced ? " (synced to gateway)" : "";
@@ -1133,6 +1312,8 @@
         await refreshState(false);
       } catch (err) {
         showToast(err.message, true);
+      } finally {
+        killBtn.disabled = false;
       }
     });
 
@@ -1181,6 +1362,7 @@
           max_orders_per_day: Number($("gw-pref-max-orders-day").value) || cur.max_orders_per_day || 100,
           require_approval: $("gw-pref-require-approval").checked,
           require_bracket_on_entry: $("gw-pref-require-bracket").checked,
+          wash_sale_policy: ($("gw-pref-wash-sale-policy") && $("gw-pref-wash-sale-policy").value) || cur.wash_sale_policy || "block",
           approval_threshold_usd: cur.approval_threshold_usd != null ? String(cur.approval_threshold_usd) : null,
         };
         try {
@@ -1211,9 +1393,23 @@
     $("form-strategy").addEventListener("submit", saveStrategyForm);
     $("form-execution").addEventListener("submit", saveExecutionForm);
 
-    $("btn-live-cancel").addEventListener("click", () => {
+    function cancelLiveConfirmDialog() {
       pendingLivePayload = null;
-      $("dialog-live-confirm").close();
+      const savedEnv =
+        (currentState && currentState.config && currentState.config.execution_env) || "paper";
+      const execSelect = $("cfg-exec-env");
+      if (execSelect) execSelect.value = savedEnv;
+      const dlg = $("dialog-live-confirm");
+      if (dlg && dlg.open) dlg.close();
+    }
+
+    $("btn-live-cancel").addEventListener("click", cancelLiveConfirmDialog);
+    $("dialog-live-confirm").addEventListener("cancel", () => {
+      pendingLivePayload = null;
+      const savedEnv =
+        (currentState && currentState.config && currentState.config.execution_env) || "paper";
+      const execSelect = $("cfg-exec-env");
+      if (execSelect) execSelect.value = savedEnv;
     });
 
     $("form-live-confirm").addEventListener("submit", async (evt) => {

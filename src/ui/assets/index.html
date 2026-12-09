@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>QuantVibe Local Agent Control Center</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1220'/%3E%3Cpath d='M7 22l6-9 5 4 7-9' stroke='%2338bdf8' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
@@ -49,6 +50,9 @@
       <button id="tab-overview" class="tab-btn" role="tab" type="button" tabindex="0" aria-selected="true" aria-controls="panel-overview" data-tab="overview">
         Overview &amp; Telemetry
       </button>
+      <button id="tab-status" class="tab-btn" role="tab" type="button" tabindex="-1" aria-selected="false" aria-controls="panel-status" data-tab="status">
+        System Status <span id="tab-status-pill" class="pill pill-neutral">—</span>
+      </button>
       <button id="tab-strategy" class="tab-btn" role="tab" type="button" tabindex="-1" aria-selected="false" aria-controls="panel-strategy" data-tab="strategy">
         Strategy &amp; Prompts
       </button>
@@ -63,6 +67,16 @@
     <main class="main-content">
       <!-- OVERVIEW PANEL -->
       <section id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview">
+        <section id="overview-health-strip" class="callout callout-warn hidden" aria-label="System status alert" aria-live="polite">
+          <div class="health-strip-row">
+            <div>
+              <strong id="overview-health-title">System Status</strong>
+              <p id="overview-health-summary"></p>
+            </div>
+            <button id="btn-open-status" type="button" class="btn btn-secondary btn-sm">Open System Status</button>
+          </div>
+        </section>
+
         <div class="kpi-grid" aria-label="Portfolio and agent metrics">
           <article class="kpi-card">
             <span class="kpi-label">Active Strategy</span>
@@ -376,7 +390,7 @@
               Broker API keys stay strictly inside the isolated gateway pod and are never revealed here.
             </p>
             <div id="gw-prefs-summary" class="empty-state">Gateway preferences unavailable (connect quantvibe-trade-gateway).</div>
-            <div id="gw-prefs-editor" class="form-grid" style="margin-top: 12px;">
+            <div id="gw-prefs-editor" class="form-grid gw-prefs-editor">
               <div class="field">
                 <label for="gw-pref-max-notional">Gateway Max Order Notional (USD)</label>
                 <input id="gw-pref-max-notional" type="number" min="10" step="10" placeholder="25000">
@@ -393,8 +407,16 @@
                 <label for="gw-pref-max-orders-day">Gateway Max Orders / Day</label>
                 <input id="gw-pref-max-orders-day" type="number" min="1" max="500" step="1" placeholder="100">
               </div>
+              <div class="field">
+                <label for="gw-pref-wash-sale-policy">Wash-Sale Guard (30-Day IRS)</label>
+                <select id="gw-pref-wash-sale-policy" name="gw_wash_sale_policy">
+                  <option value="block">Block re-entry for 30 days (Default)</option>
+                  <option value="warn">Warn AI in prompt only</option>
+                </select>
+                <span class="field-hint">Broker-enforced IRS Section 1091 wash-sale guard (overrides looser agent settings).</span>
+              </div>
             </div>
-            <div class="checkbox-row" style="margin-top: 8px;">
+            <div class="checkbox-row gw-prefs-checks">
               <label class="checkbox-label">
                 <input id="gw-pref-allow-short" type="checkbox">
                 <span>Allow Equity Short Selling</span>
@@ -416,7 +438,7 @@
                 <span>Require Gateway Approval on All Orders</span>
               </label>
             </div>
-            <div class="form-actions" style="margin: 10px 0 14px;">
+            <div class="form-actions gw-prefs-actions">
               <button id="btn-save-gw-prefs" type="button" class="btn btn-secondary">Save Gateway Preferences</button>
             </div>
             <div id="gw-alerts-empty" class="empty-state">No recent trade alerts reported by gateway.</div>
@@ -473,6 +495,14 @@
                 </select>
                 <span class="field-hint">Controls overnight/extended equity session windows (options stay Regular 09:30–16:00 ET).</span>
               </div>
+              <div class="field">
+                <label for="risk-wash-sale-policy">Wash-Sale Guard (30-Day IRS)</label>
+                <select id="risk-wash-sale-policy" name="wash_sale_policy">
+                  <option value="block">Block re-entry for 30 days (Default)</option>
+                  <option value="warn">Warn AI in prompt only</option>
+                </select>
+                <span class="field-hint">Blocks or warns before re-buying a security (or call option) sold at a loss within 30 days. Stricter Trade Gateway policy always wins.</span>
+              </div>
             </div>
             <div class="checkbox-row">
               <label class="checkbox-label">
@@ -509,9 +539,10 @@
           <h2>Strict Write-Only Credential Vault (Zero Reveal — Even to Account Owner)</h2>
           <p>
             <code>quant-agent</code> stores ONLY your per-user <strong>QuantVibe Platform API Key</strong>,
-            your <strong>Trade Gateway Bearer Token</strong>, your optional <strong>Agent AI API Key</strong> (used by
-            <code>openai_compatible</code> in 2-container mode or forwarded strictly to an isolated <code>agent-acp</code> /
-            <code>agent-codex</code> sidecar), and optional <strong>Swarm Auth Token</strong> in a local mode-<code>0600</code> file.
+            your <strong>Trade Gateway Bearer Token</strong>, your optional <strong>Agent AI API Key</strong> (only needed for
+            <code>openai_compatible</code> in 2-container mode or an isolated <code>agent-codex</code> sidecar —
+            not required for <code>$0</code> deterministic or OAuth-authenticated <code>agent-acp</code> sidecars),
+            and optional <strong>Swarm Auth Token</strong> in a local mode-<code>0600</code> file.
             <strong>Broker API keys live exclusively in <code>quantvibe-trade-gateway</code> and are rejected here.</strong>
             No endpoint, HTML view, log line, or error message can ever return or reveal any saved secret
             (not even masked tails).
@@ -519,6 +550,26 @@
         </section>
 
         <div id="secrets-grid" class="secrets-grid"></div>
+      </section>
+
+      <!-- SYSTEM STATUS & DIAGNOSTICS PANEL -->
+      <section id="panel-status" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-status">
+        <section class="card" aria-labelledby="status-overview-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="status-overview-heading">AI Trader System Status &amp; Diagnostics</h2>
+              <p id="status-summary-text" class="help-text">Running live connectivity and guardrail checks…</p>
+            </div>
+            <div class="status-header-actions">
+              <span id="status-overall-badge" class="pill pill-neutral">CHECKING</span>
+              <span id="status-checked-at" class="help-text tabular-nums">—</span>
+              <span id="status-cloud-sync-at" class="help-text tabular-nums">Cloud Config Sync: —</span>
+              <button id="btn-sync-config-cloud" type="button" class="btn btn-secondary btn-sm">Sync Config to Cloud</button>
+              <button id="btn-recheck-status" type="button" class="btn btn-secondary btn-sm">Re-run Health Checks</button>
+            </div>
+          </div>
+          <div id="status-checks-grid" class="status-checks-grid" aria-live="polite"></div>
+        </section>
       </section>
     </main>
 

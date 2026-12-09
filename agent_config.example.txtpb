@@ -106,6 +106,10 @@ starting_cash_usd: 10000.0
 # max_daily_gross_notional_usd: 30000.0
 # allow_extended_hours: true
 # require_bracket_on_entry: true
+# auto_place_exit_orders: true
+# wash_sale_policy: "block"
+# exit_monitor_interval_secs: 60
+# fill_callback_url: "http://quant-agent:8787/v1/callbacks/order-filled"
 # schedule_mode: "23_5"                   # "23_5" (default) | "24_5_ats" | "legacy_16h"
 # enforce_pdt_guard: true
 # kill_switch_file: "/tmp/quant-agent.halt"

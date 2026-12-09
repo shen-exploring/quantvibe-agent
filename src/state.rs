@@ -7,7 +7,7 @@ use crate::broker::BrokerFill;
 use crate::config::{AgentConfig, ExecutionEnv};
 use crate::decimal::FixedDecimal;
 use crate::dlp::mask_sensitive_for_persistence;
-use crate::risk::OrderSide;
+use crate::risk::{AssetType, OrderSide};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -381,6 +381,65 @@ pub struct PendingOrderRecord {
     pub completed: bool,
 }
 
+/// Lifecycle status of a durable [`PendingExitPlan`] attached to an opening equity/option order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingExitPlanStatus {
+    #[default]
+    AwaitingEntryFill,
+    /// Partial entry fill armed; keep monitoring for additional fills to upsize the resting exit.
+    PartiallyProtected,
+    ProtectedByNativeBracket,
+    ExitOrderPlaced,
+    Closed,
+    Canceled,
+}
+
+impl PendingExitPlanStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Closed | Self::Canceled)
+    }
+
+    pub fn is_protected(self) -> bool {
+        matches!(self, Self::ProtectedByNativeBracket | Self::ExitOrderPlaced)
+    }
+
+    pub fn needs_entry_fill_monitoring(self) -> bool {
+        matches!(self, Self::AwaitingEntryFill | Self::PartiallyProtected)
+    }
+}
+
+/// Durable exit plan persisted when an opening BUY/entry order (equity or option) is submitted.
+/// Keyed by `entry_order_id` (and indexed by `client_order_id`) so real-time signed fill callbacks,
+/// the 60s background fill monitor, and the cycle-start reconciler can immediately attach resting
+/// exit orders and allow AI target adjustments without duplicate sells.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingExitPlan {
+    pub entry_order_id: String,
+    pub client_order_id: String,
+    pub symbol: String,
+    pub asset_type: AssetType,
+    pub side: OrderSide,
+    pub qty: FixedDecimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_price: Option<FixedDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take_profit_price: Option<FixedDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_loss_price: Option<FixedDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_loss_limit_price: Option<FixedDecimal>,
+    #[serde(default)]
+    pub bracket_attached_natively: bool,
+    #[serde(default)]
+    pub exit_order_ids: Vec<String>,
+    #[serde(default)]
+    pub status: PendingExitPlanStatus,
+    pub created_at_utc: String,
+    #[serde(default)]
+    pub updated_at_utc: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRuntimeState {
     #[serde(default = "default_runtime_schema")]
@@ -397,6 +456,16 @@ pub struct AgentRuntimeState {
     pub locally_recorded_fill_ids: Vec<String>,
     #[serde(default)]
     pub pending_orders: BTreeMap<String, PendingOrderRecord>,
+    /// Durable post-fill exit plans keyed by `entry_order_id`.
+    #[serde(default)]
+    pub pending_exit_plans: BTreeMap<String, PendingExitPlan>,
+    /// Idempotent deduplication ledger for fill callback / monitor `fill_id`s (bounded).
+    #[serde(default)]
+    pub processed_callback_fill_ids: Vec<String>,
+    /// Durable realized-loss closes over the trailing 35 days for IRS 30-day wash-sale checks
+    /// (merged with live broker fill history on every cycle so recovery survives wipes).
+    #[serde(default)]
+    pub wash_sale_losses: Vec<crate::wash_sale::WashSaleLossRecord>,
     #[serde(default)]
     pub consecutive_losses: u32,
     #[serde(default)]
@@ -492,8 +561,118 @@ impl AgentRuntimeState {
         self.pending_orders.values().any(|rec| !rec.completed)
     }
 
-    /// Merges out-of-band `pending_orders` persisted on disk (for example from a concurrent
-    /// manual approval in `approvals.rs`) without resurrecting orders completed in this cycle.
+    pub fn is_callback_fill_processed(&self, fill_id: &str) -> bool {
+        let clean = fill_id.trim();
+        !clean.is_empty() && self.processed_callback_fill_ids.iter().any(|f| f == clean)
+    }
+
+    pub fn mark_callback_fill_processed(&mut self, fill_id: &str) {
+        let clean = fill_id.trim();
+        if !clean.is_empty() {
+            push_bounded_unique(&mut self.processed_callback_fill_ids, &[clean.to_string()]);
+        }
+    }
+
+    pub fn record_pending_exit_plan(&mut self, plan: PendingExitPlan) {
+        let key = if !plan.entry_order_id.trim().is_empty() {
+            plan.entry_order_id.trim().to_string()
+        } else {
+            plan.client_order_id.trim().to_string()
+        };
+        if key.is_empty() {
+            return;
+        }
+        self.pending_exit_plans.insert(key, plan);
+        while self.pending_exit_plans.len() > MAX_PENDING_ORDER_RECORDS {
+            let oldest = self
+                .pending_exit_plans
+                .iter()
+                .filter(|(_, p)| p.status.is_terminal())
+                .min_by(|a, b| a.1.created_at_utc.cmp(&b.1.created_at_utc))
+                .or_else(|| {
+                    self.pending_exit_plans
+                        .iter()
+                        .min_by(|a, b| a.1.created_at_utc.cmp(&b.1.created_at_utc))
+                })
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => {
+                    self.pending_exit_plans.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+
+    pub fn find_exit_plan_key(
+        &self,
+        order_id: &str,
+        client_order_id: &str,
+    ) -> Option<String> {
+        let oid = order_id.trim();
+        if !oid.is_empty() && self.pending_exit_plans.contains_key(oid) {
+            return Some(oid.to_string());
+        }
+        let cid = client_order_id.trim();
+        if !cid.is_empty() {
+            if self.pending_exit_plans.contains_key(cid) {
+                return Some(cid.to_string());
+            }
+            if let Some((k, _)) = self
+                .pending_exit_plans
+                .iter()
+                .find(|(_, p)| p.client_order_id == cid || p.entry_order_id == oid)
+            {
+                return Some(k.clone());
+            }
+        }
+        None
+    }
+
+    pub fn has_awaiting_exit_plans(&self) -> bool {
+        self.pending_exit_plans
+            .values()
+            .any(|p| p.status.needs_entry_fill_monitoring())
+    }
+
+    /// Merge newly discovered realized-loss closes into the bounded 35-day wash-sale loss ledger.
+    pub fn record_wash_sale_losses(
+        &mut self,
+        incoming: &[crate::wash_sale::WashSaleLossRecord],
+        now_utc: DateTime<Utc>,
+    ) {
+        if !incoming.is_empty() {
+            let mut seen: BTreeSet<String> = self
+                .wash_sale_losses
+                .iter()
+                .map(|r| r.fill_id.clone())
+                .collect();
+            for rec in incoming {
+                let fid = rec.fill_id.trim();
+                if fid.is_empty() || !rec.realized_pnl.is_negative() || seen.contains(fid) {
+                    continue;
+                }
+                seen.insert(fid.to_string());
+                self.wash_sale_losses.push(rec.clone());
+            }
+        }
+        let cutoff = now_utc - ChronoDuration::days(35);
+        self.wash_sale_losses.retain(|rec| {
+            DateTime::parse_from_rfc3339(rec.loss_executed_at_utc.trim())
+                .map(|dt| dt.with_timezone(&Utc) >= cutoff)
+                .unwrap_or(false)
+        });
+        if self.wash_sale_losses.len() > MAX_TRACKED_FILL_IDS {
+            self.wash_sale_losses
+                .sort_by(|a, b| a.loss_executed_at_utc.cmp(&b.loss_executed_at_utc));
+            let excess = self.wash_sale_losses.len() - MAX_TRACKED_FILL_IDS;
+            self.wash_sale_losses.drain(..excess);
+        }
+    }
+
+    /// Merges out-of-band `pending_orders`, `pending_exit_plans`, and `processed_callback_fill_ids`
+    /// persisted on disk (for example from a concurrent manual approval, real-time fill callback,
+    /// or 60s background exit monitor) without clobbering more advanced lifecycle states.
     pub fn merge_external_pending_orders(
         &mut self,
         disk: &AgentRuntimeState,
@@ -508,6 +687,45 @@ impl AgentRuntimeState {
                 continue;
             }
             self.record_pending_order(key, rec.clone());
+        }
+        push_bounded_unique(
+            &mut self.processed_callback_fill_ids,
+            &disk.processed_callback_fill_ids,
+        );
+        self.record_wash_sale_losses(&disk.wash_sale_losses, Utc::now());
+        for (plan_key, disk_plan) in &disk.pending_exit_plans {
+            match self.pending_exit_plans.get_mut(plan_key) {
+                None => {
+                    self.pending_exit_plans
+                        .insert(plan_key.clone(), disk_plan.clone());
+                }
+                Some(cur) => {
+                    // Preserve whichever side advanced the plan further (e.g. callback placed exit
+                    // while the AI turn was running).
+                    let disk_rank = exit_plan_status_rank(disk_plan.status);
+                    let cur_rank = exit_plan_status_rank(cur.status);
+                    if disk_rank > cur_rank
+                        || (disk_rank == cur_rank && disk_plan.updated_at_utc > cur.updated_at_utc)
+                    {
+                        cur.status = disk_plan.status;
+                        cur.updated_at_utc = disk_plan.updated_at_utc.clone();
+                        if disk_plan.take_profit_price.is_some() {
+                            cur.take_profit_price = disk_plan.take_profit_price;
+                        }
+                        if disk_plan.stop_loss_price.is_some() {
+                            cur.stop_loss_price = disk_plan.stop_loss_price;
+                        }
+                        if disk_plan.stop_loss_limit_price.is_some() {
+                            cur.stop_loss_limit_price = disk_plan.stop_loss_limit_price;
+                        }
+                    }
+                    for eid in &disk_plan.exit_order_ids {
+                        if !eid.trim().is_empty() && !cur.exit_order_ids.contains(eid) {
+                            cur.exit_order_ids.push(eid.clone());
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -648,6 +866,15 @@ impl AgentRuntimeState {
                 .map(|dt| dt.with_timezone(&Utc) >= cutoff)
                 .unwrap_or(false)
         });
+        self.pending_exit_plans.retain(|_, plan| {
+            if !plan.status.is_terminal() {
+                return true;
+            }
+            DateTime::parse_from_rfc3339(plan.created_at_utc.trim())
+                .map(|dt| dt.with_timezone(&Utc) >= cutoff)
+                .unwrap_or(false)
+        });
+        self.record_wash_sale_losses(&[], now_utc);
     }
 
     /// Mask any accidental secret/token patterns in string fields prior to disk persistence.
@@ -661,6 +888,9 @@ impl AgentRuntimeState {
         for id in &mut self.locally_recorded_fill_ids {
             *id = mask_sensitive_for_persistence(id, &[]);
         }
+        for id in &mut self.processed_callback_fill_ids {
+            *id = mask_sensitive_for_persistence(id, &[]);
+        }
         for rec in self.pending_orders.values_mut() {
             rec.client_order_id = mask_sensitive_for_persistence(&rec.client_order_id, &[]);
             rec.symbol = mask_sensitive_for_persistence(&rec.symbol, &[]);
@@ -668,6 +898,59 @@ impl AgentRuntimeState {
             rec.intent_reveal_nonce = mask_sensitive_for_persistence(&rec.intent_reveal_nonce, &[]);
             rec.rationale = mask_sensitive_for_persistence(&rec.rationale, &[]);
             rec.run_id = mask_sensitive_for_persistence(&rec.run_id, &[]);
+        }
+        for plan in self.pending_exit_plans.values_mut() {
+            plan.entry_order_id = mask_sensitive_for_persistence(&plan.entry_order_id, &[]);
+            plan.client_order_id = mask_sensitive_for_persistence(&plan.client_order_id, &[]);
+            plan.symbol = mask_sensitive_for_persistence(&plan.symbol, &[]);
+            for eid in &mut plan.exit_order_ids {
+                *eid = mask_sensitive_for_persistence(eid, &[]);
+            }
+        }
+        for loss in &mut self.wash_sale_losses {
+            loss.symbol = mask_sensitive_for_persistence(&loss.symbol, &[]);
+            loss.underlying = mask_sensitive_for_persistence(&loss.underlying, &[]);
+            loss.fill_id = mask_sensitive_for_persistence(&loss.fill_id, &[]);
+        }
+    }
+}
+
+fn exit_plan_status_rank(status: PendingExitPlanStatus) -> u8 {
+    match status {
+        PendingExitPlanStatus::AwaitingEntryFill => 0,
+        PendingExitPlanStatus::PartiallyProtected => 1,
+        PendingExitPlanStatus::ProtectedByNativeBracket => 2,
+        PendingExitPlanStatus::ExitOrderPlaced => 2,
+        PendingExitPlanStatus::Closed => 3,
+        PendingExitPlanStatus::Canceled => 3,
+    }
+}
+
+/// Atomically quarantines a corrupted/truncated state file to `<file>.corrupt.<YYYYMMDDTHHMMSSZ>`
+/// so the agent recovers cleanly without crash-looping or losing forensic evidence.
+pub fn quarantine_corrupt_state_file(path: &Path) -> Option<PathBuf> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let parent = path.parent()?;
+    let base = path.file_name()?.to_string_lossy();
+    let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
+    let mut candidate = parent.join(format!("{base}.corrupt.{ts}"));
+    let mut suffix = 1u32;
+    while candidate.exists() {
+        candidate = parent.join(format!("{base}.corrupt.{ts}.{suffix}"));
+        suffix = suffix.saturating_add(1);
+    }
+    match fs::rename(path, &candidate) {
+        Ok(()) => Some(candidate),
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed quarantining corrupt runtime state file"
+            );
+            None
         }
     }
 }
@@ -694,6 +977,34 @@ impl RuntimeStateStore {
     /// Loads the state; a corrupt file is an `InvalidData` error (never silently reset here).
     pub fn load(&self) -> std::io::Result<AgentRuntimeState> {
         read_json_or_default(&self.path)
+    }
+
+    /// Atomically quarantines a corrupted/truncated state file to
+    /// `<file>.corrupt.<YYYYMMDDTHHMMSSZ>` and returns clean default state so the agent
+    /// never crash-loops and can re-hydrate live positions & open orders 100% from the broker.
+    ///
+    /// Returns `(state, Some(quarantined_path))` when corruption was detected & quarantined.
+    pub fn load_or_quarantine(&self) -> (AgentRuntimeState, Option<PathBuf>) {
+        match self.load() {
+            Ok(st) => (st, None),
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                tracing::error!(
+                    path = %self.path.display(),
+                    error = %err,
+                    "corrupted runtime state file detected; quarantining and re-hydrating from broker truth"
+                );
+                let q = quarantine_corrupt_state_file(&self.path);
+                (AgentRuntimeState::default(), q)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %err,
+                    "failed reading runtime state file; falling back to empty state for broker re-hydration"
+                );
+                (AgentRuntimeState::default(), None)
+            }
+        }
     }
 
     /// Persists the state atomically under the exclusive advisory lock.

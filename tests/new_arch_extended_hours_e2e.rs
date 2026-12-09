@@ -351,6 +351,8 @@ async fn start_mock_trade_gateway(
                     position_intent: decoded.position_intent,
                     submitted_at_utc: now_rfc.clone(),
                     filled_at_utc: now_rfc,
+                    parent_order_id: String::new(),
+                    legs: Vec::new(),
                 };
                 (200, "application/x-protobuf".into(), ord_resp.encode_to_vec())
             }
@@ -683,6 +685,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
                 "order_type": "LIMIT",
                 "quantity": 1,
                 "limit_price": 5.0,
+                "take_profit_price": 7.5,
                 "option_type": "CALL",
                 "strike": 200.0,
                 "expiration": "2027-01-15",
@@ -1067,6 +1070,7 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
                 "order_type": "LIMIT",
                 "quantity": 1,
                 "limit_price": 5.0,
+                "take_profit_price": 7.5,
                 "option_type": "CALL",
                 "strike": 200.0,
                 "expiration": "2027-01-15",

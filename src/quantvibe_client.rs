@@ -3,9 +3,10 @@ use crate::dlp::{redact_secrets, scan_json, scan_text, DlpScanMode, DlpScanRepor
 use crate::symbols::{canonicalize_symbol, to_dash_alias};
 use crate::wire::{
     CreateTemplateRequest, GroundTruthPackProto, StrategyTemplateProto,
-    TelemetryFillsBatchRequest, TelemetryFillsBatchResponse, TelemetryIntentCommitRequest,
-    TelemetryIntentCommitResponse, TelemetryRunRequest, TelemetryRunResponse,
-    TelemetrySnapshotRequest, TelemetrySnapshotResponse,
+    TelemetryConfigSyncRequest, TelemetryConfigSyncResponse, TelemetryFillsBatchRequest,
+    TelemetryFillsBatchResponse, TelemetryIntentCommitRequest, TelemetryIntentCommitResponse,
+    TelemetryRunRequest, TelemetryRunResponse, TelemetrySnapshotRequest,
+    TelemetrySnapshotResponse,
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Method, StatusCode};
@@ -24,6 +25,13 @@ const MAX_BACKOFF_MS: u64 = 5_000;
 /// Upper bound on a server-requested `Retry-After` wait (seconds) before giving up.
 pub const MAX_RETRY_AFTER_SECS: u64 = 10;
 pub const MAX_FILLS_PER_BATCH: usize = 50;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentWatchlistAndFocus {
+    pub symbols: Vec<String>,
+    pub focus_categories: Vec<String>,
+    pub focus_strategy: String,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubscriptionRequiredInfo {
@@ -258,6 +266,7 @@ pub struct QuantVibeClient {
     upload_policy: UploadPolicy,
     allowed_upload_hosts: Vec<String>,
     loopback_target: bool,
+    allow_local_anonymous_reads: bool,
     max_retries: usize,
     initial_backoff_ms: u64,
 }
@@ -312,9 +321,32 @@ impl QuantVibeClient {
             upload_policy,
             allowed_upload_hosts: allowed_upload_hosts.to_vec(),
             loopback_target,
+            allow_local_anonymous_reads: false,
             max_retries: DEFAULT_MAX_RETRIES,
             initial_backoff_ms: DEFAULT_INITIAL_BACKOFF_MS,
         })
+    }
+
+    /// Canonical factory constructing a `QuantVibeClient` from [`crate::config::AgentConfig`],
+    /// preserving `upload_policy`, `allowed_upload_hosts`, and `allow_local_anonymous_reads`.
+    pub fn from_config(
+        cfg: &crate::config::AgentConfig,
+        api_key: Option<String>,
+    ) -> Result<Self, QuantVibeClientError> {
+        Ok(Self::new_with_policy(
+            &cfg.api_base_url,
+            api_key,
+            cfg.upload_policy,
+            &cfg.allowed_upload_hosts,
+        )?
+        .with_local_anonymous_reads(cfg.allow_local_anonymous_reads))
+    }
+
+    /// Opt in to anonymous read-only QuantVibe Platform requests when targeting a validated local
+    /// platform under `UploadPolicy::LocalOnly` (strictly ignored on any public/cloud host).
+    pub fn with_local_anonymous_reads(mut self, allow: bool) -> Self {
+        self.allow_local_anonymous_reads = allow;
+        self
     }
 
     pub fn assert_allowed_upload_target(&self) -> Result<(), QuantVibeClientError> {
@@ -346,6 +378,25 @@ impl QuantVibeClient {
 
     pub fn has_api_key(&self) -> bool {
         self.api_key.is_some()
+    }
+
+    /// Returns `true` when `upload_policy` is `LocalOnly` (`QUANTVIBE_LOCAL_ONLY=1`) and
+    /// `api_base_url` is a validated local endpoint (loopback, RFC1918/ULA, or single-label
+    /// container service host).
+    pub fn is_local_platform_target(&self) -> bool {
+        self.upload_policy == UploadPolicy::LocalOnly
+            && validate_upload_target(&self.api_base_url, UploadPolicy::LocalOnly, &[]).is_ok()
+    }
+
+    /// Returns `true` when read-only QuantVibe Platform calls (`quotes`, `discover`,
+    /// `ground-truth`, `templates`, `mcp`) are permitted:
+    /// - Always enabled when `QUANTVIBE_API_KEY` is configured, OR
+    /// - Enabled anonymously in `QUANTVIBE_LOCAL_ONLY=1` mode targeting a validated local
+    ///   QuantVibe Platform (e.g. Public Edition on `http://127.0.0.1:8501` or `http://quant-ui:8501`),
+    ///   while failing closed on any public/cloud host without an API key and preserving
+    ///   zero-call pure standalone mode when `allow_local_anonymous_reads` is false.
+    pub fn allows_platform_reads(&self) -> bool {
+        self.has_api_key() || (self.allow_local_anonymous_reads && self.is_local_platform_target())
     }
 
     pub fn is_cloud_subscriber(&self) -> bool {
@@ -399,7 +450,40 @@ impl QuantVibeClient {
     }
 
     pub async fn discover_opportunities(&self) -> Result<Value, QuantVibeClientError> {
-        self.get_json("/api/v1/platform/discover").await
+        self.discover_opportunities_for(None, &[], None, Some(50)).await
+    }
+
+    pub async fn discover_opportunities_for(
+        &self,
+        strategy: Option<&str>,
+        categories: &[String],
+        agent_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Value, QuantVibeClientError> {
+        let mut params = Vec::new();
+        if let Some(s) = strategy.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(format!("strategy={}", encode_segment(s)));
+        }
+        let cleaned_cats: Vec<String> = categories
+            .iter()
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| !c.is_empty())
+            .collect();
+        if !cleaned_cats.is_empty() {
+            params.push(format!("categories={}", encode_segment(&cleaned_cats.join(","))));
+        }
+        if let Some(aid) = agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(format!("agent_id={}", encode_segment(aid)));
+        }
+        if let Some(lim) = limit {
+            params.push(format!("limit={}", lim.clamp(1, 100)));
+        }
+        let path = if params.is_empty() {
+            "/api/v1/platform/discover".to_string()
+        } else {
+            format!("/api/v1/platform/discover?{}", params.join("&"))
+        };
+        self.get_json(&path).await
     }
 
     pub async fn get_options_chain(
@@ -469,6 +553,103 @@ impl QuantVibeClient {
         }
     }
 
+    /// Fetches the strictly read-only deterministic TOS-1 tactical card for a symbol.
+    pub async fn get_tactical_card(&self, symbol: &str) -> Result<Value, QuantVibeClientError> {
+        let canon = canonicalize_symbol(symbol);
+        let path = format!("/api/v1/platform/desk/tactical/cards/{}", encode_segment(&canon));
+        match self.get_json(&path).await {
+            Ok(card) => Ok(card),
+            Err(QuantVibeClientError::HttpStatus { status: 404, .. }) => {
+                if let Some(dash) = to_dash_alias(&canon) {
+                    let alt = format!(
+                        "/api/v1/platform/desk/tactical/cards/{}",
+                        encode_segment(&dash)
+                    );
+                    return self.get_json(&alt).await;
+                }
+                Err(QuantVibeClientError::HttpStatus {
+                    status: 404,
+                    path,
+                    body: format!("tactical card not found for {canon}"),
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Fetches the user-managed watchlist symbols AND discovery focus preferences assigned to
+    /// this AI trader in QuantVibe Cloud in a single round-trip.
+    pub async fn get_agent_watchlist_and_focus(
+        &self,
+        agent_id: &str,
+    ) -> Result<AgentWatchlistAndFocus, QuantVibeClientError> {
+        let clean_id = agent_id.trim();
+        if clean_id.is_empty() {
+            return Ok(AgentWatchlistAndFocus::default());
+        }
+        let path = format!("/api/v1/platform/agents/{}/watchlist", encode_segment(clean_id));
+        let val: Value = self.get_json(&path).await?;
+        let arr = val
+            .get("symbols")
+            .and_then(Value::as_array)
+            .or_else(|| val.get("watchlist").and_then(Value::as_array))
+            .or_else(|| val.get("watched_symbols").and_then(Value::as_array));
+        let mut symbols = Vec::new();
+        if let Some(items) = arr {
+            for item in items {
+                if let Some(raw) = item.as_str() {
+                    let canon = canonicalize_symbol(raw);
+                    if !canon.is_empty() && !symbols.contains(&canon) {
+                        symbols.push(canon);
+                    }
+                }
+            }
+        }
+        let mut focus_categories = Vec::new();
+        if let Some(cats) = val
+            .get("focus_categories")
+            .and_then(Value::as_array)
+            .or_else(|| val.get("categories").and_then(Value::as_array))
+        {
+            for item in cats {
+                if let Some(raw) = item.as_str() {
+                    let tok = raw.trim().to_ascii_lowercase();
+                    if !tok.is_empty() && !focus_categories.contains(&tok) {
+                        focus_categories.push(tok);
+                    }
+                }
+            }
+        }
+        let focus_strategy = val
+            .get("focus_strategy")
+            .or_else(|| val.get("strategy"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        Ok(AgentWatchlistAndFocus {
+            symbols,
+            focus_categories,
+            focus_strategy,
+        })
+    }
+
+    /// Fetches the user-managed watchlist symbols assigned to this AI trader in QuantVibe Cloud.
+    /// These tickers are analyzed on top of the ranked opportunities returned by discovery.
+    pub async fn get_agent_watchlist(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<String>, QuantVibeClientError> {
+        Ok(self.get_agent_watchlist_and_focus(agent_id).await?.symbols)
+    }
+
+    /// Fetches the read-only discovery focus categories & strategy lens for an AI trader.
+    pub async fn get_agent_focus(&self, agent_id: &str) -> Result<Value, QuantVibeClientError> {
+        let clean_id = agent_id.trim();
+        let path = format!("/api/v1/platform/agents/{}/focus", encode_segment(clean_id));
+        self.get_json(&path).await
+    }
+
     /// Validates endpoint reachability and API key scope for `quant-agent doctor`.
     pub async fn check_health_and_scope(&self) -> Result<String, QuantVibeClientError> {
         let spy = vec!["SPY".to_string()];
@@ -536,6 +717,20 @@ impl QuantVibeClient {
         self.assert_dlp_clean(req, DlpScanMode::TelemetryPayload)?;
         let path = format!(
             "/api/v1/platform/agents/{}/telemetry/runs",
+            encode_segment(agent_id)
+        );
+        self.post_json(&path, req, Some(&req.idempotency_key), true)
+            .await
+    }
+
+    pub async fn push_config(
+        &self,
+        agent_id: &str,
+        req: &TelemetryConfigSyncRequest,
+    ) -> Result<TelemetryConfigSyncResponse, QuantVibeClientError> {
+        self.assert_dlp_clean(req, DlpScanMode::TelemetryPayload)?;
+        let path = format!(
+            "/api/v1/platform/agents/{}/telemetry/config",
             encode_segment(agent_id)
         );
         self.post_json(&path, req, Some(&req.idempotency_key), true)
@@ -885,5 +1080,74 @@ mod tests {
         let fallback_str = fallback.to_string();
         assert!(!fallback_str.contains("qv_secret_123456"));
         assert!(fallback_str.contains("/account?tab=subscriptions"));
+    }
+
+    #[test]
+    fn local_only_allows_anonymous_platform_reads_while_cloud_fails_closed() {
+        // Default Allowlist against cloud host without API key MUST fail closed (even if flag set).
+        let cloud_no_key = QuantVibeClient::new_with_policy(
+            "https://api.quantvibe.app",
+            None,
+            UploadPolicy::Allowlist,
+            &[],
+        )
+        .unwrap()
+        .with_local_anonymous_reads(true);
+        assert!(!cloud_no_key.has_api_key());
+        assert!(!cloud_no_key.is_local_platform_target());
+        assert!(!cloud_no_key.allows_platform_reads());
+
+        // Pure standalone LocalOnly without `QUANTVIBE_LOCAL_ONLY=1` / anonymous-reads opt-in
+        // preserves zero platform calls.
+        let standalone_local = QuantVibeClient::new_with_policy(
+            "http://127.0.0.1:8501",
+            None,
+            UploadPolicy::LocalOnly,
+            &[],
+        )
+        .unwrap();
+        assert!(!standalone_local.allows_platform_reads());
+
+        // Explicit QUANTVIBE_LOCAL_ONLY=1 targeting local QuantVibe Platform enables
+        // anonymous read-only intel/template calls without requiring a cloud API key.
+        for local_url in [
+            "http://127.0.0.1:8501",
+            "http://quant-ui:8501",
+            "http://192.168.1.50:8501",
+        ] {
+            let mut cfg = crate::config::AgentConfig {
+                api_base_url: local_url.to_string(),
+                mcp_base_url: local_url.to_string(),
+                ..Default::default()
+            };
+            let mut env = std::collections::BTreeMap::new();
+            env.insert("QUANTVIBE_LOCAL_ONLY".to_string(), "1".to_string());
+            cfg.apply_env_map(&env).unwrap();
+            let local_client = QuantVibeClient::from_config(&cfg, None).unwrap();
+            assert!(!local_client.has_api_key());
+            assert!(local_client.is_local_platform_target());
+            assert!(local_client.allows_platform_reads());
+            assert!(!local_client.is_cloud_subscriber());
+        }
+
+        // LocalOnly targeting any public/cloud host MUST still fail closed at construction.
+        assert!(QuantVibeClient::new_with_policy(
+            "https://api.quantvibe.app",
+            None,
+            UploadPolicy::LocalOnly,
+            &[],
+        )
+        .is_err());
+
+        // Cloud host WITH an API key allows platform reads normally.
+        let cloud_with_key = QuantVibeClient::new_with_policy(
+            "https://api.quantvibe.app",
+            Some("qv_agent_valid_key_123456".into()),
+            UploadPolicy::Allowlist,
+            &[],
+        )
+        .unwrap();
+        assert!(cloud_with_key.allows_platform_reads());
+        assert!(cloud_with_key.is_cloud_subscriber());
     }
 }

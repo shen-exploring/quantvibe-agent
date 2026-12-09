@@ -1,5 +1,7 @@
 use crate::symbols::{canonicalize_symbol, split_cited_metric_key, symbol_aliases};
-use crate::wire::{AutoTradeReviewedInvestmentProto, GroundTruthPackProto};
+use crate::wire::{
+    AutoTradeReviewedInvestmentProto, GroundTruthPackProto, HydratedOptionContract,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,9 +58,105 @@ pub fn verify_grounding_single(
     verify_grounding(cited_metrics, std::slice::from_ref(pack))
 }
 
+fn insert_hydrated_option_metrics(
+    truth_map: &mut BTreeMap<String, f64>,
+    underlying_aliases: &[String],
+    opt: &HydratedOptionContract,
+) {
+    let occ = canonicalize_symbol(&opt.occ_symbol);
+    if occ.is_empty() {
+        return;
+    }
+
+    let mut pairs: Vec<(&'static str, f64)> = Vec::with_capacity(14);
+    if opt.mark.is_finite() && opt.mark > 0.0 {
+        pairs.push(("mark", opt.mark));
+        pairs.push(("mark_price", opt.mark));
+        pairs.push(("spot_price", opt.mark));
+        pairs.push(("price", opt.mark));
+        pairs.push(("last_price", opt.mark));
+    }
+    if opt.strike.is_finite() && opt.strike > 0.0 {
+        pairs.push(("strike", opt.strike));
+    }
+    if let Some(bid) = opt.bid {
+        if bid.is_finite() && bid >= 0.0 {
+            pairs.push(("bid", bid));
+            pairs.push(("bid_price", bid));
+        }
+    }
+    if let Some(ask) = opt.ask {
+        if ask.is_finite() && ask > 0.0 {
+            pairs.push(("ask", ask));
+            pairs.push(("ask_price", ask));
+        }
+    }
+    if let Some(delta) = opt.delta {
+        if delta.is_finite() {
+            pairs.push(("delta", delta));
+        }
+    }
+    if let Some(iv) = opt.iv {
+        if iv.is_finite() && iv >= 0.0 {
+            pairs.push(("iv", iv));
+            pairs.push(("implied_volatility", iv));
+        }
+    }
+    if opt.dte >= 1 {
+        pairs.push(("dte", opt.dte as f64));
+    }
+    if let Some(vol) = opt.volume {
+        pairs.push(("volume", vol as f64));
+    }
+    if let Some(oi) = opt.open_interest {
+        pairs.push(("open_interest", oi as f64));
+    }
+
+    for (field, val) in pairs {
+        truth_map.entry(format!("{occ}.{field}")).or_insert(val);
+        for alias in underlying_aliases {
+            truth_map
+                .entry(format!("{alias}.{occ}.{field}"))
+                .or_insert(val);
+        }
+    }
+}
+
+fn lookup_truth_entry(truth_map: &BTreeMap<String, f64>, key: &str) -> Option<(String, f64)> {
+    if let Some(&v) = truth_map.get(key) {
+        return Some((key.to_string(), v));
+    }
+    if let Some((canon_sym, metric)) = split_cited_metric_key(key) {
+        let exact = format!("{canon_sym}.{metric}");
+        if let Some(&v) = truth_map.get(&exact) {
+            return Some((exact, v));
+        }
+        let lower_metric = format!("{canon_sym}.{}", metric.to_ascii_lowercase());
+        if let Some(&v) = truth_map.get(&lower_metric) {
+            return Some((lower_metric, v));
+        }
+        // Handle `{UNDERLYING}.{OCC}.{metric}` with arbitrary casing on OCC or metric.
+        if let Some((sub_sym, sub_metric)) = metric.split_once('.') {
+            let sub_canon = canonicalize_symbol(sub_sym);
+            let nested = format!("{canon_sym}.{sub_canon}.{}", sub_metric.to_ascii_lowercase());
+            if let Some(&v) = truth_map.get(&nested) {
+                return Some((nested, v));
+            }
+        }
+    } else {
+        let lower = key.trim().to_ascii_lowercase();
+        if let Some(&v) = truth_map.get(&lower) {
+            return Some((lower, v));
+        }
+    }
+    None
+}
+
 /// Builds the canonical Dexter ground-truth lookup map from one or more `GroundTruthPackProto`
 /// snapshots. Emits `{SYM}.{k}` for EVERY share-class alias (e.g. BOTH `BRK.B.{k}` and
-/// `BRK-B.{k}`) plus bare keys (taking the primary/first pack when multiple packs share a bare key).
+/// `BRK-B.{k}`), indexes every pre-hydrated `>= 1 DTE` option contract's verified metrics under
+/// `{OCC}.{field}` (and `{SYM}.{OCC}.{field}`), plus bare keys (taking the primary/first pack
+/// when multiple packs share a bare key).
 pub fn build_ground_truth_map(packs: &[GroundTruthPackProto]) -> BTreeMap<String, f64> {
     let mut truth_map: BTreeMap<String, f64> = BTreeMap::new();
 
@@ -87,14 +185,19 @@ pub fn build_ground_truth_map(packs: &[GroundTruthPackProto]) -> BTreeMap<String
             }
             truth_map.entry(spot_alias.to_string()).or_insert(spot);
         }
+
+        for opt in &pack.hydrated_options {
+            insert_hydrated_option_metrics(&mut truth_map, &aliases, opt);
+        }
     }
 
     truth_map
 }
 
 /// Filters `cited_metrics` to finite keys that exist in `build_ground_truth_map(packs)`
-/// (normalizing `{sym}.{metric}`, `BRK.B.{metric}`, and `BRK-B.{metric}` to canonical
-/// `{CANON_SYM}.{metric}`), stripping portfolio accounting fields such as `account.*` or `*.average_cost`.
+/// (normalizing `{sym}.{metric}`, `BRK.B.{metric}`, `BRK-B.{metric}`, and hydrated option keys
+/// `{OCC}.{field}` to canonical keys), stripping portfolio accounting fields such as `account.*`
+/// or `*.average_cost`.
 pub fn filter_cited_metrics(
     cited_metrics: &BTreeMap<String, f64>,
     packs: &[GroundTruthPackProto],
@@ -106,22 +209,15 @@ pub fn filter_cited_metrics(
         if !val.is_finite() {
             continue;
         }
-        if let Some((canon_sym, metric)) = split_cited_metric_key(key) {
-            let canonical_key = format!("{canon_sym}.{metric}");
-            if truth_map.contains_key(&canonical_key) {
-                // Preserve exact caller key if it is already indexed in truth_map (e.g. `BRK-B.spot_price`
-                // or `BRK.B.spot_price`), otherwise emit canonical `{CANON_SYM}.{metric}`.
-                let out_key = if truth_map.contains_key(key) {
-                    key.clone()
-                } else {
-                    canonical_key
-                };
-                filtered.insert(out_key, val);
-                continue;
-            }
-        }
-        if truth_map.contains_key(key) {
-            filtered.insert(key.clone(), val);
+        if let Some((canonical_key, _)) = lookup_truth_entry(&truth_map, key) {
+            // Preserve exact caller key if it is already indexed in truth_map (e.g. `BRK-B.spot_price`
+            // or `BRK.B.spot_price`), otherwise emit canonical matched key.
+            let out_key = if truth_map.contains_key(key) {
+                key.clone()
+            } else {
+                canonical_key
+            };
+            filtered.insert(out_key, val);
         }
     }
 
@@ -158,11 +254,7 @@ pub fn verify_grounding(
             continue;
         }
 
-        let truth_opt = truth_map.get(key).copied().or_else(|| {
-            let (canon_sym, metric) = split_cited_metric_key(key)?;
-            let normalized = format!("{canon_sym}.{metric}");
-            truth_map.get(&normalized).copied()
-        });
+        let truth_opt = lookup_truth_entry(&truth_map, key).map(|(_, v)| v);
         let Some(truth) = truth_opt else {
             missing_keys.push(key.clone());
             continue;
@@ -239,10 +331,20 @@ pub fn verify_execution_grounding(
     }
 
     let mut pack_by_sym: BTreeMap<String, &GroundTruthPackProto> = BTreeMap::new();
+    let mut hydrated_opt_by_occ: BTreeMap<
+        String,
+        (&GroundTruthPackProto, &HydratedOptionContract),
+    > = BTreeMap::new();
     for p in packs {
         let sym = canonicalize_symbol(&p.symbol);
         if !sym.is_empty() {
             pack_by_sym.entry(sym).or_insert(p);
+        }
+        for opt in &p.hydrated_options {
+            let occ = canonicalize_symbol(&opt.occ_symbol);
+            if !occ.is_empty() {
+                hydrated_opt_by_occ.entry(occ).or_insert((p, opt));
+            }
         }
     }
 
@@ -264,24 +366,29 @@ pub fn verify_execution_grounding(
         if !val.is_finite() || failed_keys.contains(&key.to_ascii_uppercase()) {
             continue;
         }
+        if lookup_truth_entry(&truth_map, key).is_none() {
+            continue;
+        }
         if let Some((canon_sym, metric)) = split_cited_metric_key(key) {
-            let norm = format!("{canon_sym}.{metric}");
-            if truth_map.contains_key(&norm) || truth_map.contains_key(key) {
-                verified_symbols.insert(canon_sym);
-            }
-        } else if truth_map.contains_key(key) {
-            if let Some(ref sym) = single_pack_sym {
-                verified_symbols.insert(sym.clone());
-            } else if let Some(first_pack) = packs.first() {
-                let first_sym = canonicalize_symbol(&first_pack.symbol);
-                if !first_sym.is_empty() {
-                    verified_symbols.insert(first_sym);
+            verified_symbols.insert(canon_sym);
+            if let Some((sub_sym, _)) = metric.split_once('.') {
+                let sub_canon = canonicalize_symbol(sub_sym);
+                if hydrated_opt_by_occ.contains_key(&sub_canon) {
+                    verified_symbols.insert(sub_canon);
                 }
+            }
+        } else if let Some(ref sym) = single_pack_sym {
+            verified_symbols.insert(sym.clone());
+        } else if let Some(first_pack) = packs.first() {
+            let first_sym = canonicalize_symbol(&first_pack.symbol);
+            if !first_sym.is_empty() {
+                verified_symbols.insert(first_sym);
             }
         }
     }
 
-    // 1. Validate non-expired, positive-spot GroundTruthPack & verified citation for EVERY traded symbol
+    // 1. Validate non-expired, positive-spot GroundTruthPack (or pre-hydrated option contract)
+    //    & verified citation for EVERY traded symbol
     let unique_traded: BTreeSet<String> = traded_symbols
         .iter()
         .map(|s| canonicalize_symbol(s))
@@ -289,56 +396,100 @@ pub fn verify_execution_grounding(
         .collect();
 
     for sym in &unique_traded {
-        let Some(pack) = pack_by_sym.get(sym) else {
+        if let Some(pack) = pack_by_sym.get(sym) {
+            let spot_ok = pack.spot_fixed().is_some();
+            if !spot_ok {
+                report.mismatches.push(MetricMismatch {
+                    key: format!("{sym}.spot_price"),
+                    cited: 0.0,
+                    truth: Some(pack.spot_f64()),
+                    rel_error_pct: 100.0,
+                    reason: format!(
+                        "GroundTruthPack for traded symbol {sym} lacks positive spot_price"
+                    ),
+                });
+                report.max_rel_error_pct = report.max_rel_error_pct.max(100.0);
+            }
+
+            let exp_valid = DateTime::parse_from_rfc3339(pack.expires_at_utc.trim())
+                .ok()
+                .is_some_and(|exp| exp.with_timezone(&Utc) > now_utc);
+            if !exp_valid {
+                report.mismatches.push(MetricMismatch {
+                    key: format!("{sym}.expires_at_utc"),
+                    cited: 0.0,
+                    truth: None,
+                    rel_error_pct: 100.0,
+                    reason: format!(
+                        "GroundTruthPack for traded symbol {sym} is expired or missing valid expires_at_utc (`{}`)",
+                        pack.expires_at_utc
+                    ),
+                });
+                report.max_rel_error_pct = report.max_rel_error_pct.max(100.0);
+            }
+
+            if !verified_symbols.contains(sym) {
+                report.mismatches.push(MetricMismatch {
+                    key: format!("{sym}.spot_price"),
+                    cited: 0.0,
+                    truth: Some(pack.spot_f64()),
+                    rel_error_pct: 100.0,
+                    reason: format!(
+                        "no verified cited_metrics entry matching GroundTruthPack for traded symbol {sym}"
+                    ),
+                });
+                report.max_rel_error_pct = report.max_rel_error_pct.max(100.0);
+            }
+        } else if let Some((parent_pack, opt)) = hydrated_opt_by_occ.get(sym) {
+            if !opt.mark.is_finite() || opt.mark <= 0.0 {
+                report.mismatches.push(MetricMismatch {
+                    key: format!("{sym}.mark"),
+                    cited: 0.0,
+                    truth: Some(opt.mark),
+                    rel_error_pct: 100.0,
+                    reason: format!(
+                        "hydrated option contract {sym} lacks positive mark price"
+                    ),
+                });
+                report.max_rel_error_pct = report.max_rel_error_pct.max(100.0);
+            }
+
+            let exp_valid = DateTime::parse_from_rfc3339(parent_pack.expires_at_utc.trim())
+                .ok()
+                .is_some_and(|exp| exp.with_timezone(&Utc) > now_utc);
+            if !exp_valid {
+                report.mismatches.push(MetricMismatch {
+                    key: format!("{sym}.expires_at_utc"),
+                    cited: 0.0,
+                    truth: None,
+                    rel_error_pct: 100.0,
+                    reason: format!(
+                        "GroundTruthPack for hydrated option {sym} (underlying {}) is expired or missing valid expires_at_utc (`{}`)",
+                        parent_pack.symbol, parent_pack.expires_at_utc
+                    ),
+                });
+                report.max_rel_error_pct = report.max_rel_error_pct.max(100.0);
+            }
+
+            if !verified_symbols.contains(sym) {
+                report.mismatches.push(MetricMismatch {
+                    key: format!("{sym}.mark"),
+                    cited: 0.0,
+                    truth: Some(opt.mark),
+                    rel_error_pct: 100.0,
+                    reason: format!(
+                        "no verified cited_metrics entry matching hydrated option contract {sym}"
+                    ),
+                });
+                report.max_rel_error_pct = report.max_rel_error_pct.max(100.0);
+            }
+        } else {
             report.mismatches.push(MetricMismatch {
                 key: format!("{sym}.ground_truth_pack"),
                 cited: 0.0,
                 truth: None,
                 rel_error_pct: 100.0,
                 reason: format!("missing GroundTruthPack for traded symbol {sym}"),
-            });
-            report.max_rel_error_pct = report.max_rel_error_pct.max(100.0);
-            continue;
-        };
-
-        let spot_ok = pack.spot_fixed().is_some();
-        if !spot_ok {
-            report.mismatches.push(MetricMismatch {
-                key: format!("{sym}.spot_price"),
-                cited: 0.0,
-                truth: Some(pack.spot_f64()),
-                rel_error_pct: 100.0,
-                reason: format!("GroundTruthPack for traded symbol {sym} lacks positive spot_price"),
-            });
-            report.max_rel_error_pct = report.max_rel_error_pct.max(100.0);
-        }
-
-        let exp_valid = DateTime::parse_from_rfc3339(pack.expires_at_utc.trim())
-            .ok()
-            .is_some_and(|exp| exp.with_timezone(&Utc) > now_utc);
-        if !exp_valid {
-            report.mismatches.push(MetricMismatch {
-                key: format!("{sym}.expires_at_utc"),
-                cited: 0.0,
-                truth: None,
-                rel_error_pct: 100.0,
-                reason: format!(
-                    "GroundTruthPack for traded symbol {sym} is expired or missing valid expires_at_utc (`{}`)",
-                    pack.expires_at_utc
-                ),
-            });
-            report.max_rel_error_pct = report.max_rel_error_pct.max(100.0);
-        }
-
-        if !verified_symbols.contains(sym) {
-            report.mismatches.push(MetricMismatch {
-                key: format!("{sym}.spot_price"),
-                cited: 0.0,
-                truth: Some(pack.spot_f64()),
-                rel_error_pct: 100.0,
-                reason: format!(
-                    "no verified cited_metrics entry matching GroundTruthPack for traded symbol {sym}"
-                ),
             });
             report.max_rel_error_pct = report.max_rel_error_pct.max(100.0);
         }
@@ -356,7 +507,8 @@ pub fn verify_execution_grounding(
         report.max_rel_error_pct = report.max_rel_error_pct.max(100.0);
     }
 
-    // 3. Verify reviewed_investments[*].spot_price against GroundTruthPack when present
+    // 3. Verify reviewed_investments[*].spot_price against GroundTruthPack (or hydrated option
+    //    mark / underlying spot) when present
     for inv in reviewed_investments {
         let Some(rev_spot) = inv.spot_price else {
             continue;
@@ -365,14 +517,30 @@ pub fn verify_execution_grounding(
         if sym.is_empty() {
             continue;
         }
-        let Some(pack) = pack_by_sym.get(&sym) else {
-            continue;
-        };
-        let gt_spot = pack.spot_f64();
-        if gt_spot <= 0.0 || !gt_spot.is_finite() {
+        let mut candidate_truths: Vec<f64> = Vec::new();
+        if let Some(pack) = pack_by_sym.get(&sym) {
+            let gt_spot = pack.spot_f64();
+            if gt_spot > 0.0 && gt_spot.is_finite() {
+                candidate_truths.push(gt_spot);
+            }
+        }
+        if let Some((parent_pack, opt)) = hydrated_opt_by_occ.get(&sym) {
+            if opt.mark > 0.0 && opt.mark.is_finite() {
+                candidate_truths.push(opt.mark);
+            }
+            let parent_spot = parent_pack.spot_f64();
+            if parent_spot > 0.0 && parent_spot.is_finite() {
+                candidate_truths.push(parent_spot);
+            }
+        }
+        if candidate_truths.is_empty() {
             continue;
         }
-        let err = relative_error_pct(rev_spot, gt_spot);
+        let (gt_spot, err) = candidate_truths
+            .into_iter()
+            .map(|gt| (gt, relative_error_pct(rev_spot, gt)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
         report.checked_count += 1;
         report.matched_count += 1;
         report.max_rel_error_pct = report.max_rel_error_pct.max(err);
@@ -422,6 +590,7 @@ mod tests {
             numeric_ground_truth: gt,
             decision_card_json: String::new(),
             expires_at_utc: "2026-01-01T16:00:00Z".to_string(),
+            hydrated_options: Vec::new(),
         }
     }
 
@@ -492,6 +661,7 @@ mod tests {
             numeric_ground_truth: spy_gt,
             decision_card_json: String::new(),
             expires_at_utc: "2026-12-05T13:00:00Z".to_string(),
+            hydrated_options: Vec::new(),
         };
 
         let mut soxl_gt = BTreeMap::new();
@@ -505,6 +675,7 @@ mod tests {
             numeric_ground_truth: soxl_gt,
             decision_card_json: String::new(),
             expires_at_utc: "2026-12-05T13:00:00Z".to_string(),
+            hydrated_options: Vec::new(),
         };
 
         let mut raw_cited = BTreeMap::new();
@@ -580,5 +751,143 @@ mod tests {
         }];
         let r_ok = verify_execution_grounding(&valid_nvda, &[pack], &["NVDA".into()], &good_review, now);
         assert!(r_ok.passed, "expected pass, got {:?}", r_ok.mismatches);
+    }
+
+    #[test]
+    fn hydrated_options_dexter_grounding_validates_strikes_marks_bid_ask_delta_iv_and_rejects_fabrications() {
+        use chrono::TimeZone;
+
+        let now = Utc.with_ymd_and_hms(2026, 6, 1, 15, 0, 0).unwrap();
+        let mut pack = sample_pack();
+        pack.spot_price = Some(DecimalValue::from_str_exact("148.50").unwrap());
+        pack.expires_at_utc = "2026-06-01T16:00:00Z".to_string();
+        pack.hydrated_options = vec![
+            HydratedOptionContract {
+                occ_symbol: "NVDA260619C00150000".to_string(),
+                option_type: "CALL".to_string(),
+                strike: 150.0,
+                expiration: "2026-06-19".to_string(),
+                dte: 18,
+                bid: Some(5.10),
+                ask: Some(5.30),
+                mark: 5.20,
+                delta: Some(0.49),
+                iv: Some(0.54),
+                volume: Some(1200),
+                open_interest: Some(4500),
+            },
+            HydratedOptionContract {
+                occ_symbol: "NVDA260619P00145000".to_string(),
+                option_type: "PUT".to_string(),
+                strike: 145.0,
+                expiration: "2026-06-19".to_string(),
+                dte: 18,
+                bid: Some(3.90),
+                ask: Some(4.10),
+                mark: 4.00,
+                delta: Some(-0.42),
+                iv: Some(0.56),
+                volume: Some(900),
+                open_interest: Some(3100),
+            },
+        ];
+
+        // 1. Exact & within-1% hydrated option metrics pass both verify_grounding and verify_execution_grounding
+        let mut cited = BTreeMap::new();
+        cited.insert("NVDA.spot_price".into(), 148.50);
+        cited.insert("NVDA260619C00150000.strike".into(), 150.0);
+        cited.insert("NVDA260619C00150000.mark".into(), 5.24); // +0.77% <= 1.0%
+        cited.insert("NVDA260619C00150000.bid".into(), 5.10);
+        cited.insert("NVDA260619C00150000.ask".into(), 5.30);
+        cited.insert("NVDA260619C00150000.delta".into(), 0.49);
+        cited.insert("NVDA260619C00150000.IV".into(), 0.54); // case-insensitive field lookup
+        cited.insert("NVDA260619P00145000.delta".into(), -0.42); // negative PUT delta
+
+        let filtered = filter_cited_metrics(&cited, std::slice::from_ref(&pack));
+        assert_eq!(filtered.len(), 8);
+
+        let rev_mark = vec![AutoTradeReviewedInvestmentProto {
+            symbol: "NVDA260619C00150000".into(),
+            asset_type: "option".into(),
+            spot_price: Some(5.20),
+            ..Default::default()
+        }];
+        let r_ok = verify_execution_grounding(
+            &cited,
+            std::slice::from_ref(&pack),
+            &["NVDA260619C00150000".into()],
+            &rev_mark,
+            now,
+        );
+        assert!(r_ok.passed, "expected option grounding pass, got {:?}", r_ok.mismatches);
+        assert_eq!(r_ok.checked_count, 9);
+
+        // Reviewed investment citing underlying spot for an OCC symbol also passes cleanly
+        let rev_underlying = vec![AutoTradeReviewedInvestmentProto {
+            symbol: "NVDA260619C00150000".into(),
+            asset_type: "option".into(),
+            spot_price: Some(148.50),
+            ..Default::default()
+        }];
+        let r_rev_under = verify_execution_grounding(
+            &cited,
+            std::slice::from_ref(&pack),
+            &["NVDA260619C00150000".into()],
+            &rev_underlying,
+            now,
+        );
+        assert!(r_rev_under.passed, "expected underlying spot review pass, got {:?}", r_rev_under.mismatches);
+
+        // Underlying-prefixed nested key `NVDA.NVDA260619P00145000.mark` also verifies traded OCC symbol
+        let mut nested_cited = BTreeMap::new();
+        nested_cited.insert("NVDA.NVDA260619P00145000.mark".into(), 4.00);
+        let r_nested = verify_execution_grounding(
+            &nested_cited,
+            std::slice::from_ref(&pack),
+            &["NVDA260619P00145000".into()],
+            &[],
+            now,
+        );
+        assert!(r_nested.passed, "expected nested option key pass, got {:?}", r_nested.mismatches);
+
+        // 2. Fabricated option mark (> 1.0% error) fails closed
+        let mut bad_mark = BTreeMap::new();
+        bad_mark.insert("NVDA260619C00150000.mark".into(), 6.00);
+        let r_bad = verify_execution_grounding(
+            &bad_mark,
+            std::slice::from_ref(&pack),
+            &["NVDA260619C00150000".into()],
+            &[],
+            now,
+        );
+        assert!(!r_bad.passed);
+        assert_eq!(r_bad.mismatches[0].key, "NVDA260619C00150000.mark");
+
+        // 3. Wrong sign on PUT delta fails closed
+        let mut bad_delta = BTreeMap::new();
+        bad_delta.insert("NVDA260619P00145000.delta".into(), 0.42);
+        let r_bad_delta = verify_grounding_single(&bad_delta, &pack);
+        assert!(!r_bad_delta.passed);
+
+        // 4. Unhydrated OCC contract fails closed with missing GroundTruthPack
+        let r_unhydrated = verify_execution_grounding(
+            &cited,
+            std::slice::from_ref(&pack),
+            &["NVDA260619C00200000".into()],
+            &[],
+            now,
+        );
+        assert!(!r_unhydrated.passed);
+
+        // 5. Expired parent pack blocks option execution fail-closed
+        let after_exp = Utc.with_ymd_and_hms(2026, 6, 1, 16, 5, 0).unwrap();
+        let r_expired = verify_execution_grounding(
+            &cited,
+            &[pack],
+            &["NVDA260619C00150000".into()],
+            &[],
+            after_exp,
+        );
+        assert!(!r_expired.passed);
     }
 }

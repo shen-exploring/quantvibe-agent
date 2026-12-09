@@ -585,6 +585,8 @@ impl Broker for PaperSimBroker {
             supports_short: true,
             supports_fractional: true,
             supports_extended_hours: true,
+            supports_bracket_orders: true,
+            supports_oco_orders: true,
             supports_replace: false,
             max_client_order_id_len: 128,
             dotted_share_class_symbols: true,

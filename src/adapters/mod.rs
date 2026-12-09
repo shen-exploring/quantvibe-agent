@@ -6,6 +6,7 @@ pub mod openai;
 
 use crate::broker::OpenOrder;
 use crate::decimal::FixedDecimal;
+use crate::exit_manager::UnprotectedHolding;
 use crate::permission::{MarketSession, PermissionFeedback, PermissionPromptSummary};
 use crate::risk::{
     AccountSnapshot, AssetType, OrderClass, OrderIntent, OrderSide, OrderType, PositionIntentKind,
@@ -13,9 +14,11 @@ use crate::risk::{
 };
 use crate::symbols::canonicalize_symbol;
 use crate::templates::ParsedTemplate;
+use crate::wash_sale::{WashSaleCooldown, WashSalePolicy};
 use crate::wire::{
     deserialize_string_lossy, parse_lossy_f64, AutoTradeCapitalDeploymentProto,
     AutoTradeRunAnalysisProto, AutoTradeThinkingStepProto, GroundTruthPackProto,
+    HydratedOptionChain,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -84,12 +87,12 @@ impl MarketSessionContext {
             MarketSession::Regular => {
                 if require_bracket_on_entry {
                     lines.push(
-                        "- Regular Trading Hours (09:30–16:00 ET): Every OPENING equity/ETF order MUST carry atomic broker-native bracket protection: `order_class: \"bracket\"`, `time_in_force: \"gtc\"`, `extended_hours: false`, whole-share integer `quantity >= 1`, AND both `take_profit_price` & `stop_loss_price` (`stop_loss_price < limit_price < take_profit_price` for BUY; `take_profit_price < limit_price < stop_loss_price` for SELL short; stop distance <= 50%, reward-to-risk >= 0.50). Defined-risk LONG options (when `allow_options=true`) use `order_class: \"simple\"` and `time_in_force: \"day\"` (short options are blocked; contracts expire cleanly). Strictly risk-reducing CLOSING orders never require a bracket."
+                        "- Regular Trading Hours (09:30–16:00 ET): Every OPENING equity/ETF order MUST carry atomic broker-native bracket protection: `order_class: \"bracket\"`, `time_in_force: \"gtc\"`, `extended_hours: false`, whole-share integer `quantity >= 1`, AND both `take_profit_price` & `stop_loss_price` (`stop_loss_price < limit_price < take_profit_price` for BUY; `take_profit_price < limit_price < stop_loss_price` for SELL short; stop distance <= 50%, reward-to-risk >= 0.50). Defined-risk LONG options (when `allow_options=true`) use `order_class: \"simple\"`, `time_in_force: \"day\"`, AND MUST specify `take_profit_price` (target exit limit price > entry `limit_price`, plus optional `stop_loss_price`) in the SAME opening order instruction — once filled, the trade gateway & fill monitor automatically place the resting `SELL_TO_CLOSE` target limit order. You may adjust resting target/stop prices anytime via `order_adjustments`. Strictly risk-reducing CLOSING orders never require a bracket."
                             .to_string(),
                     );
                 } else {
                     lines.push(
-                        "- Regular Trading Hours (09:30–16:00 ET): Equities/ETFs (and Options if permitted by risk_policy.allow_options) are tradable."
+                        "- Regular Trading Hours (09:30–16:00 ET): Equities/ETFs (and Options if permitted by risk_policy.allow_options) are tradable. ALWAYS specify `take_profit_price` (and `stop_loss_price` for equities) in every opening order so automatic post-fill exit orders arm immediately upon fill; adjust resting exits anytime via `order_adjustments`."
                             .to_string(),
                     );
                 }
@@ -183,6 +186,39 @@ pub struct CycleContext {
     /// 1-retry adaptation pass (`#333`). Empty on the initial turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permission_feedback: Vec<PermissionFeedback>,
+    /// Live broker holdings currently lacking an active resting exit order AND a recovered local
+    /// target plan (e.g. post-DB-quarantine recovery or external position). Never blindly dumped;
+    /// surfaced explicitly so the AI trader decides to attach target/stop or close.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprotected_holdings: Vec<UnprotectedHolding>,
+    /// Active IRS 30-day wash-sale cooldown windows reconstructed from broker fills + local loss
+    /// ledger. Surfaced to the AI in both `block` and `warn` modes so it respects tax deferral.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wash_sale_cooldowns: Vec<WashSaleCooldown>,
+    /// User-managed watchlist symbols assigned to this AI trader via QuantVibe Cloud.
+    /// Always analyzed explicitly on top of ranked opportunities from market discovery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watched_symbols: Vec<String>,
+    /// Compact pre-hydrated liquid `>= 1 DTE` option chains for top candidate underlyings
+    /// (up to 4 ATM/near-OTM calls + 4 ATM/near-OTM puts per symbol) when `allow_options=true`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub option_chains: BTreeMap<String, HydratedOptionChain>,
+}
+
+/// Deterministic Stage A available buy-funds breakdown surfaced to every LLM adapter so proposals
+/// respect the exact binding cap (especially `non_marginable_buying_power` when `allow_margin=false`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveBuyFundsSummary {
+    pub allow_margin: bool,
+    pub binding_cap: String,
+    pub cash: FixedDecimal,
+    pub buying_power: FixedDecimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_marginable_buying_power: Option<FixedDecimal>,
+    pub base_buy_funds: FixedDecimal,
+    pub committed_open_buys: FixedDecimal,
+    pub effective_available_buy_funds: FixedDecimal,
+    pub max_single_position_usd: FixedDecimal,
 }
 
 impl CycleContext {
@@ -210,7 +246,108 @@ impl CycleContext {
                 spots.insert(key, pos.mark_price);
             }
         }
+        // Hydrate verified option marks for pre-hydrated >= 1 DTE contracts so Stage A
+        // collar and sizing gates have grounded option mark prices when broker option quotes
+        // are not separately present.
+        for chain in self.option_chains.values() {
+            for opt in chain.all_contracts() {
+                let occ = canonicalize_symbol(&opt.occ_symbol);
+                if !occ.is_empty() && !spots.contains_key(&occ) {
+                    if let Ok(px) = FixedDecimal::from_f64_checked(opt.mark) {
+                        if px.is_positive() {
+                            spots.insert(occ, px);
+                        }
+                    }
+                }
+            }
+        }
+        for pack in self.ground_truth.values() {
+            for opt in &pack.hydrated_options {
+                let occ = canonicalize_symbol(&opt.occ_symbol);
+                if !occ.is_empty() && !spots.contains_key(&occ) {
+                    if let Ok(px) = FixedDecimal::from_f64_checked(opt.mark) {
+                        if px.is_positive() {
+                            spots.insert(occ, px);
+                        }
+                    }
+                }
+            }
+        }
         spots
+    }
+
+    /// Computes the exact Stage A opening buy-funds cap (`risk.rs` P0-4) so adapters can surface
+    /// the binding constraint (`non_marginable_buying_power`, `cash`, or `buying_power`) directly
+    /// to LLMs before they size new BUY orders.
+    pub fn effective_buy_funds_summary(&self) -> EffectiveBuyFundsSummary {
+        let cash = self.account.cash;
+        let buying_power = self.account.buying_power;
+        let nmbp = self.account.non_marginable_buying_power;
+
+        let (base_buy_funds, binding_cap) = if self.risk_policy.allow_margin {
+            (
+                buying_power.max(FixedDecimal::ZERO),
+                "buying_power".to_string(),
+            )
+        } else {
+            let mut funds = cash;
+            let mut cap = "cash";
+            if buying_power < funds {
+                funds = buying_power;
+                cap = "buying_power";
+            }
+            if let Some(nm) = nmbp {
+                if nm < funds || (nm == funds && (nm < cash || nm < buying_power)) {
+                    funds = nm;
+                    cap = "non_marginable_buying_power";
+                }
+            }
+            (funds.max(FixedDecimal::ZERO), cap.to_string())
+        };
+
+        let spots = self.spot_prices_map();
+        let mut committed_open_buys = FixedDecimal::ZERO;
+        for open in &self.open_orders {
+            if open.side != OrderSide::Buy {
+                continue;
+            }
+            let open_sym = canonicalize_symbol(&open.symbol);
+            let est_notional = open.notional.filter(|n| n.is_positive()).or_else(|| {
+                let px = open.limit_price.or_else(|| spots.get(&open_sym).copied())?;
+                open.remaining_quantity
+                    .checked_mul(px)
+                    .and_then(|v| v.checked_mul(open.asset_type.contract_multiplier()))
+                    .ok()
+            });
+            if let Some(n) = est_notional.filter(|n| n.is_positive()) {
+                committed_open_buys = committed_open_buys
+                    .checked_add(n)
+                    .unwrap_or(committed_open_buys);
+            }
+        }
+
+        let effective_available_buy_funds = base_buy_funds
+            .checked_sub(committed_open_buys)
+            .unwrap_or(FixedDecimal::ZERO)
+            .max(FixedDecimal::ZERO);
+        let max_single_position_usd = self
+            .account
+            .equity_nav
+            .checked_mul(self.risk_policy.max_single_position_pct)
+            .unwrap_or(FixedDecimal::ZERO)
+            .max(FixedDecimal::ZERO);
+
+        EffectiveBuyFundsSummary {
+            allow_margin: self.risk_policy.allow_margin,
+            binding_cap,
+            cash,
+            buying_power,
+            non_marginable_buying_power: nmbp,
+            base_buy_funds,
+            committed_open_buys,
+            effective_available_buy_funds,
+            max_single_position_usd,
+        }
     }
 
     /// Selects the best primary `GroundTruthPack.snapshot_id`: prefers a pack with a
@@ -264,12 +401,211 @@ pub fn extract_quote_price(v: &Value) -> Option<FixedDecimal> {
     None
 }
 
+/// Structured AI instruction to adjust an existing resting exit order (`order_id = Some(...)`)
+/// via `replace_order` OR attach a new resting exit order to an unprotected holding
+/// (`order_id = None`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderAdjustment {
+    /// Existing resting broker order ID to modify via `replace_order`.
+    /// Omit / `null` when attaching a new resting exit order to an `UNPROTECTED_HOLDING`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_id: Option<String>,
+    pub symbol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_limit_price: Option<FixedDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_stop_price: Option<FixedDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_stop_limit_price: Option<FixedDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_quantity: Option<FixedDecimal>,
+    #[serde(default)]
+    pub rationale: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdapterDecision {
     pub orders: Vec<OrderIntent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order_adjustments: Vec<OrderAdjustment>,
     pub run_analysis: AutoTradeRunAnalysisProto,
     pub cited_metrics: BTreeMap<String, f64>,
     pub ground_truth_snapshot_id: String,
+}
+
+/// Concise deterministic prompt section highlighting live holdings without resting exit orders.
+pub fn unprotected_holdings_prompt_banner(unprotected: &[UnprotectedHolding]) -> Option<String> {
+    if unprotected.is_empty() {
+        return None;
+    }
+    let mut lines = vec![
+        "UNPROTECTED_HOLDINGS REQUIRING EXPLICIT AI DECISION (no active resting exit order and no recovered target plan — NEVER ignored; decide for each whether to attach target/stop via `order_adjustments` with `order_id: null`, or close via `orders`):".to_string(),
+    ];
+    for h in unprotected {
+        lines.push(format!(
+            "- UNPROTECTED_HOLDING {} ({:?}): qty={} (uncovered={}), avg_cost=${}, mark=${}, unrealized_pnl={} — {}",
+            h.symbol,
+            h.asset_type,
+            h.quantity,
+            h.uncovered_quantity,
+            h.avg_cost,
+            h.mark_price,
+            h.unrealized_pnl_pct,
+            h.reason
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
+/// Concise deterministic prompt section highlighting user-assigned AI trader watchlist symbols
+/// that must be analyzed explicitly on top of ranked discovered opportunities.
+pub fn watched_symbols_prompt_banner(watched: &[String]) -> Option<String> {
+    if watched.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "AI_TRADER_WATCHLIST (User-Assigned Tickers — MUST be analyzed explicitly in `reviewed_investments` ON TOP OF the top ranked stocks from market discovery): [{}]. Evaluate each watched symbol with the exact same risk, valuation/momentum, bracket, quote-freshness, and Dexter grounding discipline — never blindly buy; output BUY, WATCH, HOLD, AVOID, or SELL with clear reasoning.",
+        watched.join(", ")
+    ))
+}
+
+/// Concise deterministic prompt section exposing the exact Stage A opening buy-funds limit
+/// (`effective_available_buy_funds`) and binding cap breakdown so LLMs never propose BUYs that
+/// exceed `non_marginable_buying_power` / settled cash and fail with `INSUFFICIENT_CASH`.
+pub fn effective_buy_funds_prompt_banner(summary: &EffectiveBuyFundsSummary) -> String {
+    let nmbp_str = summary
+        .non_marginable_buying_power
+        .map(|v| format!("${v}"))
+        .unwrap_or_else(|| "none".to_string());
+    format!(
+        "STAGE_A_BUY_FUNDS_CAP (HARD DETERMINISTIC EXECUTION LIMIT — EVERY opening BUY order notional AND TOTAL new BUY notional in this cycle MUST be <= ${eff}; same-cycle SELL proceeds CANNOT fund same-cycle BUYs until settled):\n\
+         - effective_available_buy_funds: ${eff} (binding_cap=`{cap}`, allow_margin={margin})\n\
+         - breakdown: cash=${cash}, buying_power=${bp}, non_marginable_buying_power={nmbp}, committed_open_buys=${committed}, max_single_position_usd=${max_pos}\n\
+         - Sizing discipline: NEVER emit a BUY order whose `quantity * limit_price` (or `quantity * limit_price * 100` for OPTION contracts) exceeds ${eff} (nor total BUYs > ${eff}). If high-priced equities exceed ${eff}, either (a) SELL/rotate stalled holdings first to free settled cash, or (b) select lower-ticket liquid equities, ETFs, or defined-risk >= 1 DTE options whose contract cost fits cleanly within ${eff}.",
+        eff = summary.effective_available_buy_funds,
+        cap = summary.binding_cap,
+        margin = summary.allow_margin,
+        cash = summary.cash,
+        bp = summary.buying_power,
+        nmbp = nmbp_str,
+        committed = summary.committed_open_buys,
+        max_pos = summary.max_single_position_usd,
+    )
+}
+
+/// Concise deterministic prompt section presenting pre-hydrated liquid `>= 1 DTE` option chains
+/// (ATM / near-OTM calls and puts) along with exact OCC contract and Dexter grounding rules.
+pub fn hydrated_options_prompt_banner(
+    option_chains: &BTreeMap<String, HydratedOptionChain>,
+    allow_options: bool,
+) -> Option<String> {
+    if !allow_options || option_chains.is_empty() {
+        return None;
+    }
+    let mut lines = vec![
+        "HYDRATED_OPTION_CHAINS (Pre-hydrated liquid >= 1 DTE ATM/near-OTM contracts — strictly NO 0-DTE, NO naked short options; defined-risk LONG BUY calls/puts ONLY with `asset_type: \"OPTION\"`, `side: \"BUY\"`, `order_class: \"simple\"`, `time_in_force: \"day\"`, exact OCC `symbol` + matching `option_type`/`strike`/`expiration`, whole-contract `quantity >= 1`, AND required `take_profit_price > limit_price`; for Dexter <= 1.0% grounding, cite exact numbers from these contracts in `cited_metrics` as `\"{OCC_SYMBOL}.mark\"`, `\"{OCC_SYMBOL}.strike\"`, `\"{OCC_SYMBOL}.ask\"`, etc.):".to_string(),
+    ];
+    for (sym, chain) in option_chains {
+        if chain.is_empty() {
+            continue;
+        }
+        let src = if chain.pricing_source.is_empty() {
+            "chain"
+        } else {
+            chain.pricing_source.as_str()
+        };
+        lines.push(format!(
+            "- {} (spot=${:.2}, source=`{}`):",
+            sym, chain.spot_price, src
+        ));
+        for opt in chain.all_contracts() {
+            let ba = match (opt.bid, opt.ask) {
+                (Some(b), Some(a)) => format!("bid=${b:.2}/ask=${a:.2}"),
+                (None, Some(a)) => format!("ask=${a:.2}"),
+                (Some(b), None) => format!("bid=${b:.2}"),
+                (None, None) => "ref".to_string(),
+            };
+            let delta_s = opt
+                .delta
+                .map(|d| format!("delta={d:.2}"))
+                .unwrap_or_else(|| "delta=n/a".to_string());
+            let iv_s = opt
+                .iv
+                .map(|v| format!("iv={v:.3}"))
+                .unwrap_or_else(|| "iv=n/a".to_string());
+            let liq_s = match (opt.volume, opt.open_interest) {
+                (Some(v), Some(oi)) => format!("vol={v}/oi={oi}"),
+                (Some(v), None) => format!("vol={v}"),
+                (None, Some(oi)) => format!("oi={oi}"),
+                (None, None) => String::new(),
+            };
+            if liq_s.is_empty() {
+                lines.push(format!(
+                    "  * {} | {} K={:.2} exp={} ({}d) | mark=${:.2} ({}) | {} | {}",
+                    opt.occ_symbol,
+                    opt.option_type,
+                    opt.strike,
+                    opt.expiration,
+                    opt.dte,
+                    opt.mark,
+                    ba,
+                    delta_s,
+                    iv_s
+                ));
+            } else {
+                lines.push(format!(
+                    "  * {} | {} K={:.2} exp={} ({}d) | mark=${:.2} ({}) | {} | {} | {}",
+                    opt.occ_symbol,
+                    opt.option_type,
+                    opt.strike,
+                    opt.expiration,
+                    opt.dte,
+                    opt.mark,
+                    ba,
+                    delta_s,
+                    iv_s,
+                    liq_s
+                ));
+            }
+        }
+    }
+    if lines.len() <= 1 {
+        return None;
+    }
+    Some(lines.join("\n"))
+}
+
+/// Concise deterministic prompt section surfacing active IRS 30-day wash-sale cooldown windows
+/// in both `block` and `warn` modes so the AI avoids proposing blocked re-entries or weighs tax
+/// deferral explicitly.
+pub fn wash_sale_cooldown_prompt_banner(
+    policy: WashSalePolicy,
+    cooldowns: &[WashSaleCooldown],
+) -> Option<String> {
+    if policy == WashSalePolicy::Off || cooldowns.is_empty() {
+        return None;
+    }
+    let header = match policy {
+        WashSalePolicy::Block => {
+            "WASH_SALE_COOLDOWN (IRS 30-Day Policy = BLOCK — opening BUY / BUY_TO_OPEN orders on listed symbols and underlying equity/CALL equivalents are HARD-BLOCKED until safe_reentry_date; DO NOT waste order slots proposing them; closing risk-reducing SELL exits remain ALWAYS allowed):"
+        }
+        WashSalePolicy::Warn => {
+            "WASH_SALE_COOLDOWN (IRS 30-Day Policy = WARN — buying any listed symbol or underlying equity/CALL equivalent before safe_reentry_date triggers an IRS wash-sale loss deferral; weigh tax cost explicitly before re-entering; closing SELL exits are unaffected):"
+        }
+        WashSalePolicy::Off => return None,
+    };
+    let mut lines = vec![header.to_string()];
+    for c in cooldowns {
+        lines.push(format!(
+            "- WASH_SALE_COOLDOWN {} (underlying={}): last_loss_date={}, safe_reentry_date={}, realized_loss=${}",
+            c.symbol,
+            c.underlying,
+            c.loss_date_et,
+            c.safe_reentry_date,
+            c.realized_loss,
+        ));
+    }
+    Some(lines.join("\n"))
 }
 
 #[async_trait]
@@ -306,6 +642,17 @@ pub fn decision_output_contract_prompt(decision_mode: &str) -> String {
                \"extended_hours\": false,\n\
                \"time_in_force\": \"gtc\",\n\
                \"rationale\": \"Grounded value allocation with broker-native GTC bracket protection.\"\n\
+             }}\n\
+           ],\n\
+           \"order_adjustments\": [\n\
+             {{\n\
+               \"order_id\": \"<existing_resting_exit_order_id_or_null_to_attach_exit_to_unprotected_holding>\",\n\
+               \"symbol\": \"NVDA\",\n\
+               \"new_limit_price\": 155.0,\n\
+               \"new_stop_price\": null,\n\
+               \"new_stop_limit_price\": null,\n\
+               \"new_quantity\": null,\n\
+               \"rationale\": \"Raise resting take-profit target after breakout momentum confirmed.\"\n\
              }}\n\
            ],\n\
            \"run_analysis\": {{\n\
@@ -373,14 +720,23 @@ pub fn decision_output_contract_prompt(decision_mode: &str) -> String {
            and `stop_loss_price` (`stop_loss_price < limit_price < take_profit_price` for BUY; \
            `take_profit_price < limit_price < stop_loss_price` for SELL short; stop distance <= 50%, R:R >= 0.50) \
            so positions self-exit on the broker even if this agent disconnects. Defined-risk LONG options use \
-           `order_class: \"simple\"` and `time_in_force: \"day\"` (short options blocked). Strictly risk-reducing \
-           closing orders (`SELL` closing long / `BUY` covering short) do NOT require a bracket. During \
-           `pre_market`, `after_hours`, or `overnight` sessions (when `allow_extended_hours=true`), emit ONLY \
-           whole-share equity/ETF `LIMIT` orders with `extended_hours: true` and `time_in_force: \"day\"` \
-           (closing exits only when `require_bracket_on_entry=true`; only `overnight_tradable: true` symbols \
-           during `overnight`); stand pat (`[]`) during `maintenance_break` or `closed`. Note `open_orders` \
-           in the input lists resting unfilled broker orders; avoid re-emitting identical resting orders \
-           unless intentionally replacing price/size.\n\
+           `order_class: \"simple\"`, `time_in_force: \"day\"`, AND MUST include `take_profit_price` (your target \
+           exit limit price > entry `limit_price`, plus optional `stop_loss_price`) in the SAME opening order \
+           instruction so the trade gateway & fill monitor automatically place the resting `SELL_TO_CLOSE` target \
+           limit the instant the entry fills (short options blocked). On non-bracket brokers, also include \
+           `take_profit_price` (and `stop_loss_price`) on opening `simple` equity orders so post-fill exits arm \
+           automatically. Strictly risk-reducing closing orders (`SELL` closing long / `BUY` covering short) do NOT \
+           require a bracket. During `pre_market`, `after_hours`, or `overnight` sessions (when \
+           `allow_extended_hours=true`), emit ONLY whole-share equity/ETF `LIMIT` orders with `extended_hours: true` \
+           and `time_in_force: \"day\"` (closing exits only when `require_bracket_on_entry=true`; only \
+           `overnight_tradable: true` symbols during `overnight`); stand pat (`[]`) during `maintenance_break` or \
+           `closed`. Note `open_orders` in the input lists ALL resting broker orders (including resting exit/bracket \
+           legs); avoid re-emitting identical resting orders.\n\
+         - `order_adjustments`: Optional JSON array (use `[]` if no adjustments needed) to modify resting exit \
+           target/stop orders in-place (`order_id` from `open_orders`, plus `new_limit_price` / `new_stop_price` / \
+           `new_stop_limit_price` / `new_quantity`) OR to attach a resting exit order to any holding listed in \
+           `unprotected_holdings` (`order_id: null`, specifying `symbol`, `new_limit_price` as take-profit target \
+           and/or `new_stop_price` as stop-loss).\n\
          - `run_analysis.reviewed_investments`: MUST be a JSON array of objects (never strings); \
            each `key_metrics` MUST be a JSON array of `{{\"label\": \"...\", \"value\": \"...\"}}` objects, \
            and `conviction` must be an integer `0..100`.\n\
@@ -388,8 +744,10 @@ pub fn decision_output_contract_prompt(decision_mode: &str) -> String {
            `{{\"step\": 1, \"phase\": \"...\", \"title\": \"...\", \"reasoning\": \"...\", \"conclusion\": \"...\"}}` \
            (NEVER a prose string).\n\
          - `cited_metrics`: JSON object containing ONLY numeric market metrics from the fetched \
-           `ground_truth` GroundTruthPacks (format `\"{{SYMBOL}}.{{metric}}\"`, e.g. `\"NVDA.spot_price\"` or \
-           `\"NVDA.roic_5y_median\"`, within <= 1.0% of `ground_truth`). NEVER include portfolio accounting \
+           `ground_truth` GroundTruthPacks and pre-hydrated `option_chains` (format `\"{{SYMBOL}}.{{metric}}\"`, \
+           e.g. `\"NVDA.spot_price\"`, `\"NVDA.roic_5y_median\"`, or for hydrated options \
+           `\"NVDA260619C00150000.mark\"`, `\"NVDA260619C00150000.strike\"`, `\"NVDA260619C00150000.ask\"`, \
+           within <= 1.0% of `ground_truth`/`option_chains`). NEVER include portfolio accounting \
            fields such as `account.*` (e.g. `account.cash`, `account.equity_nav`) or `*.average_cost`.\n\
          - `ground_truth_snapshot_id`: string `snapshot_id` from `ground_truth`.\n\
          - NEVER emit secrets, credentials, emails, or internal IPs."
@@ -697,10 +1055,71 @@ struct RawOrderIntent {
     rationale: Option<String>,
 }
 
+fn deserialize_order_adjustments_lossy<'de, D>(
+    deserializer: D,
+) -> Result<Vec<RawOrderAdjustment>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Some(val) = Option::<Value>::deserialize(deserializer)? else {
+        return Ok(Vec::new());
+    };
+    match val {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(_) => serde_json::from_value(val).map_err(serde::de::Error::custom),
+        Value::Object(_) => serde_json::from_value::<RawOrderAdjustment>(val)
+            .map(|o| vec![o])
+            .map_err(serde::de::Error::custom),
+        other => Err(serde::de::Error::custom(format!(
+            "expected order_adjustments array or null, got {other}"
+        ))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawOrderAdjustment {
+    #[serde(default, deserialize_with = "deserialize_opt_string_lossy")]
+    order_id: Option<String>,
+    #[serde(deserialize_with = "deserialize_string_lossy")]
+    symbol: String,
+    #[serde(
+        default,
+        alias = "limit_price",
+        alias = "take_profit_price",
+        deserialize_with = "deserialize_opt_number_or_string"
+    )]
+    new_limit_price: Option<NumberOrString>,
+    #[serde(
+        default,
+        alias = "stop_price",
+        alias = "stop_loss_price",
+        deserialize_with = "deserialize_opt_number_or_string"
+    )]
+    new_stop_price: Option<NumberOrString>,
+    #[serde(
+        default,
+        alias = "stop_limit_price",
+        alias = "stop_loss_limit_price",
+        deserialize_with = "deserialize_opt_number_or_string"
+    )]
+    new_stop_limit_price: Option<NumberOrString>,
+    #[serde(
+        default,
+        alias = "quantity",
+        alias = "qty",
+        deserialize_with = "deserialize_opt_number_or_string"
+    )]
+    new_quantity: Option<NumberOrString>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lossy")]
+    rationale: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct RawAdapterDecision {
     #[serde(default, deserialize_with = "deserialize_orders_lossy")]
     orders: Vec<RawOrderIntent>,
+    #[serde(default, deserialize_with = "deserialize_order_adjustments_lossy")]
+    order_adjustments: Vec<RawOrderAdjustment>,
     #[serde(default, deserialize_with = "deserialize_run_analysis_lossy")]
     run_analysis: Option<AutoTradeRunAnalysisProto>,
     #[serde(default, deserialize_with = "deserialize_cited_metrics_lossy")]
@@ -890,6 +1309,46 @@ pub fn parse_adapter_decision_json(
         }
     }
 
+    let mut order_adjustments = Vec::with_capacity(parsed.order_adjustments.len());
+    for raw_adj in parsed.order_adjustments {
+        let sym = canonicalize_symbol(&raw_adj.symbol);
+        if sym.is_empty() {
+            continue;
+        }
+        let new_limit_price = match raw_adj.new_limit_price {
+            Some(v) => Some(v.to_fixed()?),
+            None => None,
+        };
+        let new_stop_price = match raw_adj.new_stop_price {
+            Some(v) => Some(v.to_fixed()?),
+            None => None,
+        };
+        let new_stop_limit_price = match raw_adj.new_stop_limit_price {
+            Some(v) => Some(v.to_fixed()?),
+            None => None,
+        };
+        let new_quantity = match raw_adj.new_quantity {
+            Some(v) => Some(v.to_fixed()?),
+            None => None,
+        };
+        if new_limit_price.is_none()
+            && new_stop_price.is_none()
+            && new_stop_limit_price.is_none()
+            && new_quantity.is_none()
+        {
+            continue;
+        }
+        order_adjustments.push(OrderAdjustment {
+            order_id: raw_adj.order_id.filter(|s| !s.trim().is_empty()),
+            symbol: sym,
+            new_limit_price,
+            new_stop_price,
+            new_stop_limit_price,
+            new_quantity,
+            rationale: raw_adj.rationale.unwrap_or_default(),
+        });
+    }
+
     let snapshot_id = parsed
         .ground_truth_snapshot_id
         .filter(|s| !s.trim().is_empty())
@@ -897,6 +1356,7 @@ pub fn parse_adapter_decision_json(
 
     Ok(AdapterDecision {
         orders,
+        order_adjustments,
         run_analysis,
         cited_metrics: parsed.cited_metrics,
         ground_truth_snapshot_id: snapshot_id,
@@ -1016,6 +1476,8 @@ pub(crate) fn compact_desk_cards_for_prompt(
         "regime",
         "governor",
         "position_plan",
+        "discovery_rank_bucket",
+        "discovery_quick_summary",
     ];
     const CAPPED_ARRAYS: &[(&str, usize)] = &[("why", 4), ("risks", 3), ("signals", 5)];
 
@@ -1189,6 +1651,7 @@ mod tests {
                 numeric_ground_truth: gt_metrics,
                 decision_card_json: String::new(),
                 expires_at_utc: "2026-01-01T16:00:00Z".to_string(),
+                hydrated_options: Vec::new(),
             },
         );
 
@@ -1214,6 +1677,10 @@ mod tests {
             market_session: None,
             permission_summary: None,
             permission_feedback: Vec::new(),
+            unprotected_holdings: Vec::new(),
+            wash_sale_cooldowns: Vec::new(),
+            watched_symbols: Vec::new(),
+            option_chains: BTreeMap::new(),
         }
     }
 

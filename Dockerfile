@@ -25,7 +25,7 @@ COPY templates ./templates
 COPY src ./src
 
 ENV CARGO_BUILD_JOBS=12
-RUN --mount=type=cache,id=cargo-reg-qagent,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,id=cargo-reg-qagent-${TARGETARCH},target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-target-qagent-${TARGETARCH},target=/build/target \
     set -eu; \
     if [ "${TARGETARCH}" = "arm64" ] && [ "${BUILDARCH}" != "arm64" ]; then \

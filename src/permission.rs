@@ -5358,6 +5358,7 @@ mod tests {
                 order_class: None,
                 time_in_force: None,
                 submitted_at_utc: None,
+                parent_order_id: None,
             },
             OpenOrder {
                 broker_order_ref: "agent-sell".into(),
@@ -5376,6 +5377,7 @@ mod tests {
                 order_class: None,
                 time_in_force: None,
                 submitted_at_utc: None,
+                parent_order_id: None,
             },
         ];
 

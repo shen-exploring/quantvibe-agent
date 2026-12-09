@@ -687,6 +687,7 @@ impl DecisionAdapter for FixedOrdersAdapter {
             }
         }
         Ok(AdapterDecision {
+            order_adjustments: Vec::new(),
             orders: self.orders.clone(),
             run_analysis: AutoTradeRunAnalysisProto {
                 schema_version: 1,
@@ -1765,6 +1766,7 @@ async fn p2_retry_unseen_symbol_null_spot_and_persistent_streak_auto_demote() {
             let mut cited = BTreeMap::new();
             cited.insert(format!("{sym}.spot_price"), gt_px);
             Ok(AdapterDecision {
+            order_adjustments: Vec::new(),
                 orders: vec![sample_order(sym, OrderSide::Buy, qty, px)],
                 run_analysis: AutoTradeRunAnalysisProto {
                     schema_version: 1,
@@ -1852,7 +1854,7 @@ async fn p2_retry_unseen_symbol_null_spot_and_persistent_streak_auto_demote() {
     )
     .unwrap();
     let mut cfg_streak = base_config(qv.base_url(), &dir, "ag-streak-demote", ExecutionEnv::Live);
-    cfg_streak.symbols = vec!["MSFT".into()];
+    cfg_streak.symbols = vec!["MSFT".into(), "NVDA".into()];
     cfg_streak.permission_policy = Some(PermissionPolicyConfig {
         turbo_mode: TurboModeConfig {
             mode: TurboModeKind::Full,
@@ -1872,7 +1874,9 @@ async fn p2_retry_unseen_symbol_null_spot_and_persistent_streak_auto_demote() {
         on_decide: None,
     };
     let buy_after = FixedOrdersAdapter {
-        orders: vec![sample_order("MSFT", OrderSide::Buy, "1", "400")],
+        // Use NVDA (a distinct symbol not in MSFT's 30-day IRS wash-sale cooldown) so Stage A
+        // passes and Stage B persisted consecutive_losses=2 Turbo auto-demote is exercised!
+        orders: vec![sample_order("NVDA", OrderSide::Buy, "1", "125")],
         conviction: 90,
         on_decide: None,
     };
@@ -1918,6 +1922,7 @@ async fn delayed_and_immediate_fills_preserve_ai_rationale_with_brk_b_parity_and
                 }
             }
             Ok(AdapterDecision {
+            order_adjustments: Vec::new(),
                 orders: self.orders.clone(),
                 run_analysis: AutoTradeRunAnalysisProto {
                     schema_version: 1,
@@ -2188,6 +2193,7 @@ async fn multi_partial_fill_no_telemetry_idempotency_and_stage_b_approval_ration
                 }
             }
             Ok(AdapterDecision {
+            order_adjustments: Vec::new(),
                 orders: self.orders.clone(),
                 run_analysis: AutoTradeRunAnalysisProto {
                     schema_version: 1,

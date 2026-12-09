@@ -1,442 +1,32 @@
 use crate::adapters::codex::build_sanitized_child_env;
 use crate::adapters::{
-    compact_desk_cards_for_prompt, decision_output_contract_prompt, parse_adapter_decision_json,
-    AdapterDecision, AdapterError, CycleContext, DecisionAdapter,
+    compact_desk_cards_for_prompt, decision_output_contract_prompt,
+    effective_buy_funds_prompt_banner, hydrated_options_prompt_banner, parse_adapter_decision_json,
+    unprotected_holdings_prompt_banner, wash_sale_cooldown_prompt_banner,
+    watched_symbols_prompt_banner, AdapterDecision, AdapterError, CycleContext, DecisionAdapter,
 };
 use crate::dlp::{redact_secrets, scan_text, DlpScanMode};
-use crate::quantvibe_client::{
-    assert_no_broker_headers, is_docker_internal_host, is_loopback_host, is_rfc1918_or_ula,
+use crate::quantvibe_client::assert_no_broker_headers;
+use agent_swarm_client::{AgentSwarmClient, SwarmClientConfig, SwarmClientError};
+use agent_swarm_core::{
+    HarnessKind, IsolationMode, PayerMode, SandboxTier, SessionPolicy, TaskId, TaskRequest,
+    WorkspaceIsolation,
 };
+use agent_swarm_proto::{rpc_paths, task_request_to_pb};
 use async_trait::async_trait;
 use prost::Message;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
-use url::{Host, Url};
+use url::Url;
 
-pub const PROTOBUF_CONTENT_TYPE: &str = "application/x-protobuf";
+pub use agent_swarm_proto::{pb, PROTOBUF_CONTENT_TYPE};
 pub const DEFAULT_CODEX_SWARM_ENDPOINT: &str = "http://agent-codex:7778";
 pub const DEFAULT_ACP_SWARM_ENDPOINT: &str = "http://agent-acp:7777";
 const DEFAULT_SWARM_TIMEOUT_SECS: u64 = 180;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 250;
-const RPC_SUBMIT_TASK_PATH: &str = "/agent_swarm.v1.AgentSwarmService/SubmitTask";
-const RPC_GET_TASK_PATH: &str = "/agent_swarm.v1.AgentSwarmService/GetTask";
-const RPC_CANCEL_TASK_PATH: &str = "/agent_swarm.v1.AgentSwarmService/CancelTask";
-const RPC_CLOSE_SESSION_PATH: &str = "/agent_swarm.v1.AgentSwarmService/CloseSession";
-const RPC_GET_POOL_STATUS_PATH: &str = "/agent_swarm.v1.AgentSwarmService/GetPoolStatus";
-
-/// Wire-exact `agent_swarm.v1` Protobuf messages matching `agent-swarm/proto/agent_swarm/v1/swarm.proto`.
-pub mod pb {
-    use prost::{Enumeration, Message};
-    use std::collections::BTreeMap;
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration)]
-    #[repr(i32)]
-    pub enum HarnessKind {
-        Unspecified = 0,
-        AcpV1 = 1,
-        Codex = 2,
-        ClaudeCode = 3,
-        OpenCode = 4,
-        Goose = 5,
-        Custom = 6,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration)]
-    #[repr(i32)]
-    pub enum SandboxTier {
-        Unspecified = 0,
-        LocalProcess = 1,
-        OsSandbox = 2,
-        Container = 3,
-        MicroVm = 4,
-        K8sSandbox = 5,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration)]
-    #[repr(i32)]
-    pub enum WorkspaceIsolation {
-        Unspecified = 0,
-        EphemeralWorktree = 1,
-        CleanScratch = 2,
-        SharedReadOnly = 3,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration)]
-    #[repr(i32)]
-    pub enum PayerMode {
-        Unspecified = 0,
-        ManagedApi = 1,
-        ByokApi = 2,
-        NativeSubscription = 3,
-        Local = 4,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration)]
-    #[repr(i32)]
-    pub enum OnMissing {
-        Unspecified = 0,
-        Fail = 1,
-        ImportCapsuleToFresh = 2,
-        StartFresh = 3,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration)]
-    #[repr(i32)]
-    pub enum TaskStatus {
-        Unspecified = 0,
-        Completed = 1,
-        Failed = 2,
-        Cancelled = 3,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration)]
-    #[repr(i32)]
-    pub enum TaskState {
-        Unspecified = 0,
-        Queued = 1,
-        Running = 2,
-        Completed = 3,
-        Failed = 4,
-        Cancelled = 5,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration)]
-    #[repr(i32)]
-    pub enum TurnRole {
-        Unspecified = 0,
-        System = 1,
-        User = 2,
-        Assistant = 3,
-        Tool = 4,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration)]
-    #[repr(i32)]
-    pub enum ImportMode {
-        Unspecified = 0,
-        NativeResume = 1,
-        PromptEnvelope = 2,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration)]
-    #[repr(i32)]
-    pub enum SlotState {
-        Unspecified = 0,
-        Idle = 1,
-        Busy = 2,
-        Draining = 3,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct Harness {
-        #[prost(enumeration = "HarnessKind", tag = "1")]
-        pub kind: i32,
-        #[prost(string, tag = "2")]
-        pub custom_name: String,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct HarnessCapabilities {
-        #[prost(bool, tag = "1")]
-        pub streaming: bool,
-        #[prost(bool, tag = "2")]
-        pub native_resume: bool,
-        #[prost(bool, tag = "3")]
-        pub persistent_process: bool,
-        #[prost(bool, tag = "4")]
-        pub cooperative_cancel: bool,
-        #[prost(bool, tag = "5")]
-        pub permission_requests: bool,
-        #[prost(bool, tag = "6")]
-        pub mcp_servers: bool,
-        #[prost(bool, tag = "7")]
-        pub native_capsule_import: bool,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct ReuseSession {
-        #[prost(string, tag = "1")]
-        pub session_id: String,
-        #[prost(uint64, optional, tag = "2")]
-        pub expected_fence: Option<u64>,
-        #[prost(enumeration = "OnMissing", tag = "3")]
-        pub on_missing: i32,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct FreshSession {
-        #[prost(bool, optional, tag = "1")]
-        pub reuse_warm_sandbox: Option<bool>,
-        #[prost(enumeration = "WorkspaceIsolation", tag = "2")]
-        pub workspace_mode: i32,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct FreshSandbox {
-        #[prost(enumeration = "SandboxTier", tag = "1")]
-        pub min_tier: i32,
-        #[prost(bool, optional, tag = "2")]
-        pub teardown_on_complete: Option<bool>,
-    }
-
-    pub mod session_policy {
-        use super::{FreshSandbox, FreshSession, ReuseSession};
-        use prost::Oneof;
-
-        #[derive(Clone, PartialEq, Oneof)]
-        pub enum Mode {
-            #[prost(message, tag = "1")]
-            ReuseSession(ReuseSession),
-            #[prost(message, tag = "2")]
-            FreshSession(FreshSession),
-            #[prost(message, tag = "3")]
-            FreshSandbox(FreshSandbox),
-        }
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct SessionPolicy {
-        #[prost(oneof = "session_policy::Mode", tags = "1, 2, 3")]
-        pub mode: Option<session_policy::Mode>,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct CapsuleTurn {
-        #[prost(enumeration = "TurnRole", tag = "1")]
-        pub role: i32,
-        #[prost(string, tag = "2")]
-        pub content: String,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct SessionCapsule {
-        #[prost(uint32, tag = "1")]
-        pub version: u32,
-        #[prost(string, tag = "2")]
-        pub session_id: String,
-        #[prost(message, optional, tag = "3")]
-        pub source_harness: Option<Harness>,
-        #[prost(uint64, tag = "4")]
-        pub fence: u64,
-        #[prost(uint64, tag = "5")]
-        pub exported_at_ms: u64,
-        #[prost(message, repeated, tag = "6")]
-        pub turns: Vec<CapsuleTurn>,
-        #[prost(string, optional, tag = "7")]
-        pub summary: Option<String>,
-        #[prost(string, optional, tag = "8")]
-        pub native_handle: Option<String>,
-        #[prost(string, optional, tag = "9")]
-        pub workspace_ref: Option<String>,
-        #[prost(btree_map = "string, string", tag = "10")]
-        pub metadata: BTreeMap<String, String>,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct LossReport {
-        #[prost(message, optional, tag = "1")]
-        pub source_harness: Option<Harness>,
-        #[prost(message, optional, tag = "2")]
-        pub target_harness: Option<Harness>,
-        #[prost(enumeration = "ImportMode", tag = "3")]
-        pub mode: i32,
-        #[prost(uint64, tag = "4")]
-        pub turns_carried: u64,
-        #[prost(uint64, tag = "5")]
-        pub turns_dropped: u64,
-        #[prost(bool, tag = "6")]
-        pub native_state_dropped: bool,
-        #[prost(string, repeated, tag = "7")]
-        pub notes: Vec<String>,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct Usage {
-        #[prost(uint64, tag = "1")]
-        pub input_tokens: u64,
-        #[prost(uint64, tag = "2")]
-        pub output_tokens: u64,
-        #[prost(uint64, tag = "3")]
-        pub cached_input_tokens: u64,
-        #[prost(uint64, tag = "4")]
-        pub cost_micro_usd: u64,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct TaskRequest {
-        #[prost(string, tag = "1")]
-        pub task_id: String,
-        #[prost(string, optional, tag = "2")]
-        pub tenant_id: Option<String>,
-        #[prost(message, optional, tag = "3")]
-        pub harness: Option<Harness>,
-        #[prost(message, repeated, tag = "4")]
-        pub fallback_harnesses: Vec<Harness>,
-        #[prost(string, tag = "5")]
-        pub prompt: String,
-        #[prost(message, optional, tag = "6")]
-        pub policy: Option<SessionPolicy>,
-        #[prost(bool, tag = "7")]
-        pub multi_tenant: bool,
-        #[prost(enumeration = "SandboxTier", optional, tag = "8")]
-        pub min_tier: Option<i32>,
-        #[prost(message, optional, tag = "9")]
-        pub required_capabilities: Option<HarnessCapabilities>,
-        #[prost(int32, tag = "10")]
-        pub priority: i32,
-        #[prost(string, optional, tag = "11")]
-        pub model: Option<String>,
-        #[prost(string, optional, tag = "12")]
-        pub workspace: Option<String>,
-        #[prost(btree_map = "string, string", tag = "13")]
-        pub env: BTreeMap<String, String>,
-        #[prost(uint64, optional, tag = "14")]
-        pub timeout_ms: Option<u64>,
-        #[prost(uint64, optional, tag = "15")]
-        pub budget_micro_usd: Option<u64>,
-        #[prost(enumeration = "PayerMode", tag = "16")]
-        pub payer: i32,
-        #[prost(message, optional, tag = "17")]
-        pub capsule: Option<SessionCapsule>,
-        #[prost(btree_map = "string, string", tag = "18")]
-        pub metadata: BTreeMap<String, String>,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct TaskResult {
-        #[prost(string, tag = "1")]
-        pub task_id: String,
-        #[prost(string, tag = "2")]
-        pub session_id: String,
-        #[prost(string, tag = "3")]
-        pub slot_id: String,
-        #[prost(message, optional, tag = "4")]
-        pub harness: Option<Harness>,
-        #[prost(enumeration = "SandboxTier", tag = "5")]
-        pub tier: i32,
-        #[prost(enumeration = "TaskStatus", tag = "6")]
-        pub status: i32,
-        #[prost(string, tag = "7")]
-        pub output: String,
-        #[prost(string, optional, tag = "8")]
-        pub error: Option<String>,
-        #[prost(uint64, tag = "9")]
-        pub fence: u64,
-        #[prost(message, optional, tag = "10")]
-        pub usage: Option<Usage>,
-        #[prost(string, optional, tag = "11")]
-        pub auth_slot: Option<String>,
-        #[prost(message, optional, tag = "12")]
-        pub loss_report: Option<LossReport>,
-        #[prost(uint64, tag = "13")]
-        pub last_event_seq: u64,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct ApiError {
-        #[prost(string, tag = "1")]
-        pub code: String,
-        #[prost(string, tag = "2")]
-        pub message: String,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct TaskStatusResponse {
-        #[prost(string, tag = "1")]
-        pub task_id: String,
-        #[prost(enumeration = "TaskState", tag = "2")]
-        pub state: i32,
-        #[prost(message, optional, tag = "3")]
-        pub result: Option<TaskResult>,
-        #[prost(message, optional, tag = "4")]
-        pub error: Option<ApiError>,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct SubmitTaskRequest {
-        #[prost(message, optional, tag = "1")]
-        pub task: Option<TaskRequest>,
-        #[prost(bool, tag = "2")]
-        pub wait: bool,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct SubmitTaskResponse {
-        #[prost(string, tag = "1")]
-        pub task_id: String,
-        #[prost(string, tag = "2")]
-        pub events_url: String,
-        #[prost(string, tag = "3")]
-        pub status_url: String,
-        #[prost(message, optional, tag = "4")]
-        pub result: Option<TaskResult>,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct GetTaskRequest {
-        #[prost(string, tag = "1")]
-        pub task_id: String,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct CancelTaskRequest {
-        #[prost(string, tag = "1")]
-        pub task_id: String,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct CancelResponse {
-        #[prost(bool, tag = "1")]
-        pub cancelled: bool,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct CloseSessionRequest {
-        #[prost(string, tag = "1")]
-        pub session_id: String,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct CloseSessionResponse {
-        #[prost(bool, tag = "1")]
-        pub closed: bool,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct GetPoolStatusRequest {}
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct SlotStatus {
-        #[prost(string, tag = "1")]
-        pub slot_id: String,
-        #[prost(message, optional, tag = "2")]
-        pub harness: Option<Harness>,
-        #[prost(enumeration = "SandboxTier", tag = "3")]
-        pub tier: i32,
-        #[prost(enumeration = "SlotState", tag = "4")]
-        pub state: i32,
-        #[prost(string, optional, tag = "5")]
-        pub session_id: Option<String>,
-        #[prost(uint64, tag = "6")]
-        pub tasks_served: u64,
-        #[prost(bool, tag = "7")]
-        pub dedicated: bool,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct PoolStatus {
-        #[prost(message, repeated, tag = "1")]
-        pub slots: Vec<SlotStatus>,
-        #[prost(uint64, tag = "2")]
-        pub queue_depth: u64,
-        #[prost(uint64, tag = "3")]
-        pub live_sessions: u64,
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SwarmHarness {
@@ -488,133 +78,59 @@ impl SwarmHarness {
         }
     }
 
-    pub fn to_pb_harness(&self) -> pb::Harness {
+    pub fn to_core_harness(&self) -> HarnessKind {
         match self {
-            Self::Auto | Self::Codex => pb::Harness {
-                kind: pb::HarnessKind::Codex as i32,
-                custom_name: String::new(),
-            },
-            Self::Acp => pb::Harness {
-                kind: pb::HarnessKind::AcpV1 as i32,
-                custom_name: String::new(),
-            },
-            Self::ClaudeCode => pb::Harness {
-                kind: pb::HarnessKind::ClaudeCode as i32,
-                custom_name: String::new(),
-            },
-            Self::OpenCode => pb::Harness {
-                kind: pb::HarnessKind::OpenCode as i32,
-                custom_name: String::new(),
-            },
-            Self::Goose => pb::Harness {
-                kind: pb::HarnessKind::Goose as i32,
-                custom_name: String::new(),
-            },
-            Self::Custom(name) => pb::Harness {
-                kind: pb::HarnessKind::Custom as i32,
-                custom_name: name.clone(),
-            },
+            Self::Auto | Self::Codex => HarnessKind::Codex,
+            Self::Acp => HarnessKind::AcpV1,
+            Self::ClaudeCode => HarnessKind::ClaudeCode,
+            Self::OpenCode => HarnessKind::OpenCode,
+            Self::Goose => HarnessKind::Goose,
+            Self::Custom(name) => HarnessKind::Custom(name.clone()),
         }
+    }
+
+    pub fn from_core_harness(kind: HarnessKind) -> Self {
+        match kind {
+            HarnessKind::AcpV1 => Self::Acp,
+            HarnessKind::Codex => Self::Codex,
+            HarnessKind::ClaudeCode => Self::ClaudeCode,
+            HarnessKind::OpenCode => Self::OpenCode,
+            HarnessKind::Goose => Self::Goose,
+            HarnessKind::Custom(name) => Self::Custom(name),
+        }
+    }
+
+    pub fn to_pb_harness(&self) -> pb::Harness {
+        agent_swarm_proto::harness_to_pb(&self.to_core_harness())
     }
 
     fn from_pb_harness(pb_h: &pb::Harness) -> Option<Self> {
-        match pb::HarnessKind::try_from(pb_h.kind).ok()? {
-            pb::HarnessKind::AcpV1 => Some(Self::Acp),
-            pb::HarnessKind::Codex => Some(Self::Codex),
-            pb::HarnessKind::ClaudeCode => Some(Self::ClaudeCode),
-            pb::HarnessKind::OpenCode => Some(Self::OpenCode),
-            pb::HarnessKind::Goose => Some(Self::Goose),
-            pb::HarnessKind::Custom => {
-                let name = pb_h.custom_name.trim();
-                if name.is_empty() {
-                    None
-                } else {
-                    Some(Self::Custom(name.to_string()))
-                }
-            }
-            pb::HarnessKind::Unspecified => None,
-        }
+        agent_swarm_proto::harness_from_pb(pb_h.clone())
+            .ok()
+            .map(Self::from_core_harness)
     }
 }
 
-fn is_allowed_ipv4(ip: Ipv4Addr) -> bool {
-    if ip.is_unspecified()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-    {
-        return false;
-    }
-    ip.is_loopback() || ip.is_private()
-}
-
-/// Validates `swarm_endpoint` against local/private-network SSRF policy:
-/// permits ONLY `http://` or `https://` to loopback (`127.0.0.1`, `::1`, `localhost`),
-/// RFC1918 / IPv6 ULA subnets, or single-label Docker Compose / `host.docker.internal` hosts.
-/// Public internet domains, link-local IMDS (`169.254.0.0/16`), unspecified (`0.0.0.0`),
+/// Validates `swarm_endpoint` against local/private-network SSRF policy via
+/// [`agent_swarm_client::validate_swarm_endpoint`]: permits ONLY `http://` or `https://` to
+/// loopback (`127.0.0.1`, `::1`, `localhost`), RFC1918 / IPv6 ULA subnets, or internal/Compose
+/// hosts. Public internet domains, link-local IMDS (`169.254.0.0/16`), unspecified (`0.0.0.0`),
 /// embedded credentials, query strings, fragments, and non-root paths are rejected fail-closed.
 pub fn validate_swarm_endpoint(raw_url: &str) -> Result<Url, AdapterError> {
-    let trimmed = raw_url.trim().trim_end_matches('/');
+    let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return Err(AdapterError::Configuration(
             "swarm_endpoint is required for agent_swarm adapter".into(),
         ));
     }
-    let parsed = Url::parse(trimmed).map_err(|e| {
+    let normalized = agent_swarm_client::validate_swarm_endpoint(trimmed, false)
+        .map_err(|e| AdapterError::Configuration(redact_secrets(&e.to_string(), &[])))?;
+    Url::parse(&normalized).map_err(|e| {
         AdapterError::Configuration(format!(
             "invalid swarm_endpoint: {}",
             redact_secrets(&e.to_string(), &[])
         ))
-    })?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(AdapterError::Configuration(
-            "swarm_endpoint must not contain embedded userinfo credentials".into(),
-        ));
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(AdapterError::Configuration(
-            "swarm_endpoint must not contain query or fragment".into(),
-        ));
-    }
-    let path = parsed.path();
-    if !path.is_empty() && path != "/" {
-        return Err(AdapterError::Configuration(format!(
-            "swarm_endpoint must not contain a base path (`{path}`)"
-        )));
-    }
-    let scheme = parsed.scheme().to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return Err(AdapterError::Configuration(format!(
-            "unsupported swarm_endpoint scheme `{scheme}`"
-        )));
-    }
-
-    let allowed = match parsed.host() {
-        Some(Host::Ipv4(ip)) => is_allowed_ipv4(ip),
-        Some(Host::Ipv6(ip)) => {
-            if let Some(mapped) = ip.to_ipv4_mapped() {
-                is_allowed_ipv4(mapped)
-            } else {
-                let is_link_local = (ip.segments()[0] & 0xffc0) == 0xfe80;
-                !ip.is_unspecified()
-                    && !ip.is_multicast()
-                    && !is_link_local
-                    && (ip.is_loopback() || is_rfc1918_or_ula(&parsed))
-            }
-        }
-        Some(Host::Domain(_)) => is_loopback_host(&parsed) || is_docker_internal_host(&parsed),
-        None => false,
-    };
-
-    if !allowed {
-        let host_disp = parsed.host_str().unwrap_or("<missing>");
-        return Err(AdapterError::Configuration(format!(
-            "swarm_endpoint host `{host_disp}` rejected by SSRF guard (only loopback, RFC1918/ULA private IPs, and single-label Compose hosts are allowed)"
-        )));
-    }
-
-    Ok(parsed)
+    })
 }
 
 /// Strictly sanitized environment forwarded inside `TaskRequest.env` to `agent-swarm` sidecars.
@@ -714,6 +230,7 @@ pub struct AgentSwarmAdapter {
     isolation_policy: SwarmIsolationPolicy,
     timeout: Duration,
     poll_interval: Duration,
+    swarm_client: Option<AgentSwarmClient>,
     http: reqwest::Client,
 }
 
@@ -724,7 +241,10 @@ impl fmt::Debug for AgentSwarmAdapter {
             .field("endpoint", &self.endpoint)
             .field("harness", &self.harness)
             .field("model", &self.model)
-            .field("auth_token", &self.auth_token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .field(
                 "agent_ai_api_key",
                 &self.agent_ai_api_key.as_ref().map(|_| "[REDACTED]"),
@@ -735,6 +255,33 @@ impl fmt::Debug for AgentSwarmAdapter {
 }
 
 impl AgentSwarmAdapter {
+    fn build_swarm_client(
+        endpoint: &str,
+        auth_token: Option<&str>,
+        timeout: Duration,
+        poll_interval: Duration,
+    ) -> Option<AgentSwarmClient> {
+        if endpoint.starts_with("https://") {
+            return None;
+        }
+        let mut cfg = SwarmClientConfig::new(endpoint)
+            .with_request_timeout(timeout.min(Duration::from_secs(300)))
+            .with_poll_interval(poll_interval);
+        if let Some(tok) = auth_token {
+            cfg = cfg.with_bearer_token(tok);
+        }
+        AgentSwarmClient::new(cfg).ok()
+    }
+
+    fn rebuild_swarm_client(&mut self) {
+        self.swarm_client = Self::build_swarm_client(
+            &self.endpoint,
+            self.auth_token.as_deref(),
+            self.timeout,
+            self.poll_interval,
+        );
+    }
+
     pub fn new(
         mode: SwarmAdapterMode,
         endpoint: impl Into<String>,
@@ -745,7 +292,9 @@ impl AgentSwarmAdapter {
         let raw_endpoint = endpoint.into();
         let parsed = validate_swarm_endpoint(&raw_endpoint)?;
         let normalized = parsed.as_str().trim_end_matches('/').to_string();
-        let cleaned_model = model.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let cleaned_model = model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let cleaned_token = auth_token
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -762,6 +311,14 @@ impl AgentSwarmAdapter {
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|&n| n > 0)
             .unwrap_or(DEFAULT_SWARM_TIMEOUT_SECS);
+        let timeout = Duration::from_secs(timeout_secs);
+        let poll_interval = Duration::from_millis(DEFAULT_POLL_INTERVAL_MS);
+        let swarm_client = Self::build_swarm_client(
+            &normalized,
+            cleaned_token.as_deref(),
+            timeout,
+            poll_interval,
+        );
 
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(timeout_secs.min(300)))
@@ -778,8 +335,9 @@ impl AgentSwarmAdapter {
             api_base_url: None,
             mcp_base_url: None,
             isolation_policy: SwarmIsolationPolicy::SharedSandbox,
-            timeout: Duration::from_secs(timeout_secs),
-            poll_interval: Duration::from_millis(DEFAULT_POLL_INTERVAL_MS),
+            timeout,
+            poll_interval,
+            swarm_client,
             http,
         })
     }
@@ -822,11 +380,13 @@ impl AgentSwarmAdapter {
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout.max(Duration::from_millis(50));
+        self.rebuild_swarm_client();
         self
     }
 
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval.max(Duration::from_millis(5));
+        self.rebuild_swarm_client();
         self
     }
 
@@ -851,7 +411,10 @@ impl AgentSwarmAdapter {
 
     fn build_rpc_headers(&self) -> Result<HeaderMap, AdapterError> {
         let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static(PROTOBUF_CONTENT_TYPE));
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static(PROTOBUF_CONTENT_TYPE),
+        );
         headers.insert(ACCEPT, HeaderValue::from_static(PROTOBUF_CONTENT_TYPE));
         if let Some(ref token) = self.auth_token {
             let mut val = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|e| {
@@ -872,13 +435,51 @@ impl AgentSwarmAdapter {
         Ok(headers)
     }
 
+    fn map_swarm_client_error(&self, err: SwarmClientError) -> AdapterError {
+        let extra = self.extra_secrets();
+        match err {
+            SwarmClientError::InvalidEndpoint(msg) => {
+                AdapterError::Configuration(redact_secrets(&msg, &extra))
+            }
+            SwarmClientError::Transport(msg) => AdapterError::Process(format!(
+                "agent-swarm transport error: {}",
+                redact_secrets(&msg, &extra)
+            )),
+            SwarmClientError::HttpStatus {
+                status,
+                code,
+                message,
+            } => {
+                let body = if code == "HTTP_ERROR" || code == "HEALTHZ_FAILED" {
+                    redact_secrets(&message, &extra)
+                } else {
+                    redact_secrets(&format!("{code}: {message}"), &extra)
+                };
+                AdapterError::HttpStatus { status, body }
+            }
+            SwarmClientError::Decode(msg) => AdapterError::Parse(redact_secrets(&msg, &extra)),
+            SwarmClientError::Timeout(dur) => {
+                AdapterError::Timeout(format!("agent-swarm request exceeded {dur:?}"))
+            }
+        }
+    }
+
     async fn call_protobuf<Req: Message, Resp: Message + Default>(
         &self,
         rpc_path: &str,
         req_msg: &Req,
     ) -> Result<Resp, AdapterError> {
-        let url = format!("{}{}", self.endpoint, rpc_path);
         let headers = self.build_rpc_headers()?;
+        if self.agent_ai_api_key.is_none() {
+            if let Some(ref client) = self.swarm_client {
+                return client
+                    .call_rpc::<Req, Resp>(rpc_path, req_msg)
+                    .await
+                    .map_err(|e| self.map_swarm_client_error(e));
+            }
+        }
+
+        let url = format!("{}{}", self.endpoint, rpc_path);
         let body_bytes = req_msg.encode_to_vec();
         let req = self
             .http
@@ -909,10 +510,8 @@ impl AgentSwarmAdapter {
             let extra = self.extra_secrets();
             if is_pb {
                 if let Ok(api_err) = pb::ApiError::decode(raw_bytes.as_ref()) {
-                    let msg = redact_secrets(
-                        &format!("{}: {}", api_err.code, api_err.message),
-                        &extra,
-                    );
+                    let msg =
+                        redact_secrets(&format!("{}: {}", api_err.code, api_err.message), &extra);
                     return Err(AdapterError::HttpStatus {
                         status: status.as_u16(),
                         body: msg,
@@ -927,45 +526,65 @@ impl AgentSwarmAdapter {
         }
 
         Resp::decode(raw_bytes.as_ref()).map_err(|e| {
-            AdapterError::Parse(format!("failed to decode protobuf `{rpc_path}` response: {e}"))
+            AdapterError::Parse(format!(
+                "failed to decode protobuf `{rpc_path}` response: {e}"
+            ))
         })
     }
 
     pub async fn get_pool_status(&self) -> Result<pb::PoolStatus, AdapterError> {
-        self.call_protobuf(RPC_GET_POOL_STATUS_PATH, &pb::GetPoolStatusRequest {})
+        if self.agent_ai_api_key.is_none() {
+            if let Some(ref client) = self.swarm_client {
+                let _ = self.build_rpc_headers()?;
+                return client
+                    .get_pool_status()
+                    .await
+                    .map_err(|e| self.map_swarm_client_error(e));
+            }
+        }
+        self.call_protobuf(rpc_paths::GET_POOL_STATUS, &pb::GetPoolStatusRequest {})
             .await
     }
 
     /// Probes `/healthz` AND `/agent_swarm.v1.AgentSwarmService/GetPoolStatus` for `quant-agent doctor`.
     pub async fn probe_health(&self) -> Result<SwarmHealthReport, AdapterError> {
-        let healthz_url = format!("{}/healthz", self.endpoint);
-        let mut req_builder = self.http.get(&healthz_url);
-        let mut headers = HeaderMap::new();
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        assert_no_broker_headers(&headers)
-            .map_err(|e| AdapterError::Configuration(e.to_string()))?;
-        req_builder = req_builder.headers(headers);
-        let resp = req_builder
-            .send()
-            .await
-            .map_err(|e| AdapterError::Transport(e.without_url()))?;
-        let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            let extra = self.extra_secrets();
-            return Err(AdapterError::HttpStatus {
-                status: status.as_u16(),
-                body: redact_secrets(&body_text, &extra),
-            });
-        }
-        let healthz_status = serde_json::from_str::<serde_json::Value>(&body_text)
-            .ok()
-            .and_then(|v| {
-                v.get("status")
-                    .and_then(|s| s.as_str())
-                    .map(ToString::to_string)
-            })
-            .unwrap_or_else(|| "ok".to_string());
+        let healthz_status = if let Some(ref client) = self.swarm_client {
+            client
+                .healthz()
+                .await
+                .map_err(|e| self.map_swarm_client_error(e))?
+                .status
+        } else {
+            let healthz_url = format!("{}/healthz", self.endpoint);
+            let mut headers = HeaderMap::new();
+            headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+            assert_no_broker_headers(&headers)
+                .map_err(|e| AdapterError::Configuration(e.to_string()))?;
+            let resp = self
+                .http
+                .get(&healthz_url)
+                .headers(headers)
+                .send()
+                .await
+                .map_err(|e| AdapterError::Transport(e.without_url()))?;
+            let status = resp.status();
+            let body_text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                let extra = self.extra_secrets();
+                return Err(AdapterError::HttpStatus {
+                    status: status.as_u16(),
+                    body: redact_secrets(&body_text, &extra),
+                });
+            }
+            serde_json::from_str::<serde_json::Value>(&body_text)
+                .ok()
+                .and_then(|v| {
+                    v.get("status")
+                        .and_then(|s| s.as_str())
+                        .map(ToString::to_string)
+                })
+                .unwrap_or_else(|| "ok".to_string())
+        };
 
         let pool = self.get_pool_status().await?;
         let slots_total = pool.slots.len();
@@ -992,9 +611,9 @@ impl AgentSwarmAdapter {
         })
     }
 
-    async fn resolve_effective_harness(&self) -> (pb::Harness, Vec<pb::Harness>) {
+    async fn resolve_effective_harness(&self) -> (HarnessKind, Vec<HarnessKind>) {
         if self.harness != SwarmHarness::Auto {
-            return (self.harness.to_pb_harness(), Vec::new());
+            return (self.harness.to_core_harness(), Vec::new());
         }
         if let Ok(pool) = self.get_pool_status().await {
             if let Some(idle_h) = pool
@@ -1005,7 +624,7 @@ impl AgentSwarmAdapter {
                 .filter_map(SwarmHarness::from_pb_harness)
                 .next()
             {
-                return (idle_h.to_pb_harness(), Vec::new());
+                return (idle_h.to_core_harness(), Vec::new());
             }
             if let Some(any_h) = pool
                 .slots
@@ -1014,20 +633,14 @@ impl AgentSwarmAdapter {
                 .filter_map(SwarmHarness::from_pb_harness)
                 .next()
             {
-                return (any_h.to_pb_harness(), Vec::new());
+                return (any_h.to_core_harness(), Vec::new());
             }
         }
         let lower_ep = self.endpoint.to_ascii_lowercase();
         if lower_ep.contains("acp") {
-            (
-                SwarmHarness::Acp.to_pb_harness(),
-                vec![SwarmHarness::Codex.to_pb_harness()],
-            )
+            (HarnessKind::AcpV1, vec![HarnessKind::Codex])
         } else {
-            (
-                SwarmHarness::Codex.to_pb_harness(),
-                vec![SwarmHarness::Acp.to_pb_harness()],
-            )
+            (HarnessKind::Codex, vec![HarnessKind::AcpV1])
         }
     }
 
@@ -1035,13 +648,22 @@ impl AgentSwarmAdapter {
         if session_id.trim().is_empty() {
             return;
         }
-        let req = pb::CloseSessionRequest {
-            session_id: session_id.to_string(),
+        let res = match (self.agent_ai_api_key.as_ref(), self.swarm_client.as_ref()) {
+            (None, Some(client)) => client
+                .close_session(&agent_swarm_core::SessionId::new(session_id))
+                .await
+                .map(|_| ())
+                .map_err(|e| self.map_swarm_client_error(e)),
+            _ => {
+                let req = pb::CloseSessionRequest {
+                    session_id: session_id.to_string(),
+                };
+                self.call_protobuf::<_, pb::CloseSessionResponse>(rpc_paths::CLOSE_SESSION, &req)
+                    .await
+                    .map(|_| ())
+            }
         };
-        if let Err(err) = self
-            .call_protobuf::<_, pb::CloseSessionResponse>(RPC_CLOSE_SESSION_PATH, &req)
-            .await
-        {
+        if let Err(err) = res {
             let extra = self.extra_secrets();
             let cleaned = redact_secrets(&err.to_string(), &extra);
             tracing::debug!(
@@ -1056,12 +678,19 @@ impl AgentSwarmAdapter {
         if task_id.trim().is_empty() {
             return;
         }
-        let req = pb::CancelTaskRequest {
-            task_id: task_id.to_string(),
-        };
-        let _ = self
-            .call_protobuf::<_, pb::CancelResponse>(RPC_CANCEL_TASK_PATH, &req)
-            .await;
+        match (self.agent_ai_api_key.as_ref(), self.swarm_client.as_ref()) {
+            (None, Some(client)) => {
+                let _ = client.cancel_task(&TaskId::new(task_id)).await;
+            }
+            _ => {
+                let req = pb::CancelTaskRequest {
+                    task_id: task_id.to_string(),
+                };
+                let _ = self
+                    .call_protobuf::<_, pb::CancelResponse>(rpc_paths::CANCEL_TASK, &req)
+                    .await;
+            }
+        }
     }
 
     async fn await_task_completion(
@@ -1074,15 +703,27 @@ impl AgentSwarmAdapter {
         }
         let deadline = Instant::now() + self.timeout;
         loop {
-            let status_resp: pb::TaskStatusResponse = self
-                .call_protobuf(
-                    RPC_GET_TASK_PATH,
-                    &pb::GetTaskRequest {
-                        task_id: task_id.to_string(),
-                    },
-                )
-                .await?;
-            let state = pb::TaskState::try_from(status_resp.state).unwrap_or(pb::TaskState::Unspecified);
+            let status_resp: pb::TaskStatusResponse =
+                match (self.agent_ai_api_key.as_ref(), self.swarm_client.as_ref()) {
+                    (None, Some(client)) => {
+                        let _ = self.build_rpc_headers()?;
+                        client
+                            .get_task(&TaskId::new(task_id))
+                            .await
+                            .map_err(|e| self.map_swarm_client_error(e))?
+                    }
+                    _ => {
+                        self.call_protobuf(
+                            rpc_paths::GET_TASK,
+                            &pb::GetTaskRequest {
+                                task_id: task_id.to_string(),
+                            },
+                        )
+                        .await?
+                    }
+                };
+            let state =
+                pb::TaskState::try_from(status_resp.state).unwrap_or(pb::TaskState::Unspecified);
             match state {
                 pb::TaskState::Completed => {
                     return status_resp.result.ok_or_else(|| {
@@ -1123,18 +764,23 @@ impl AgentSwarmAdapter {
 
 pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<String, AdapterError> {
     let compact_cards = compact_desk_cards_for_prompt(&ctx.desk_cards);
+    let effective_buy_funds = ctx.effective_buy_funds_summary();
     let context_json = serde_json::to_string(&json!({
         "run_id": ctx.run_id,
         "agent_id": ctx.agent_id,
         "symbols": ctx.symbols,
         "account": ctx.account,
+        "effective_available_buy_funds": effective_buy_funds,
         "open_orders": ctx.open_orders,
+        "unprotected_holdings": ctx.unprotected_holdings,
+        "wash_sale_cooldowns": ctx.wash_sale_cooldowns,
         "market_session": ctx.market_session,
         "risk_policy": ctx.risk_policy,
         "permission_summary": ctx.permission_summary,
         "permission_feedback": ctx.permission_feedback,
         "quotes": ctx.quotes,
         "ground_truth": ctx.ground_truth,
+        "option_chains": ctx.option_chains,
         "desk_cards": compact_cards,
     }))
     .map_err(|e| AdapterError::Parse(e.to_string()))?;
@@ -1153,17 +799,44 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
         })
         .unwrap_or_default();
 
+    let buy_funds_block = format!("{}\n\n", effective_buy_funds_prompt_banner(&effective_buy_funds));
+    let unprotected_block = unprotected_holdings_prompt_banner(&ctx.unprotected_holdings)
+        .map(|b| format!("{b}\n\n"))
+        .unwrap_or_default();
+    let wash_sale_block = wash_sale_cooldown_prompt_banner(
+        ctx.risk_policy.wash_sale_policy,
+        &ctx.wash_sale_cooldowns,
+    )
+    .map(|b| format!("{b}\n\n"))
+    .unwrap_or_default();
+    let watchlist_block = watched_symbols_prompt_banner(&ctx.watched_symbols)
+        .map(|b| format!("{b}\n\n"))
+        .unwrap_or_default();
+    let options_block =
+        hydrated_options_prompt_banner(&ctx.option_chains, ctx.risk_policy.allow_options)
+            .map(|b| format!("{b}\n\n"))
+            .unwrap_or_default();
     let prompt = format!(
         "You are running inside an isolated BYOA `agent-swarm` sidecar orchestrated by `quant-agent`.\n\
          This worker container has ZERO broker credentials or execution access.\n\
-         All required portfolio, quote, ground-truth, desk-card, and market-session data is already provided inline below. Do NOT execute shell commands, read local files, or invoke tools — analyze the inline JSON directly and reply in a single turn with ONLY the single JSON decision object.\n\n\
+         All required portfolio, quote, ground-truth, option-chain, desk-card, and market-session data is already provided inline below. Do NOT execute shell commands, read local files, or invoke tools — analyze the inline JSON directly and reply in a single turn with ONLY the single JSON decision object.\n\n\
          Strategy template (`{}`):\n{}\n\n\
+         {}\
+         {}\
+         {}\
+         {}\
+         {}\
          {}\
          {}\n\n\
          Read-only cycle context JSON:\n{}",
         ctx.template.slug,
         ctx.template.body_markdown,
         session_block,
+        buy_funds_block,
+        unprotected_block,
+        wash_sale_block,
+        watchlist_block,
+        options_block,
         decision_output_contract_prompt(decision_mode),
         context_json
     );
@@ -1219,53 +892,52 @@ impl DecisionAdapter for AgentSwarmAdapter {
             metadata.insert("schedule_mode".to_string(), ms.schedule_mode.clone());
         }
 
-        let (session_policy, min_tier) = match self.isolation_policy {
-            SwarmIsolationPolicy::SharedSandbox => (
-                pb::SessionPolicy {
-                    mode: Some(pb::session_policy::Mode::FreshSession(pb::FreshSession {
-                        reuse_warm_sandbox: Some(true),
-                        workspace_mode: pb::WorkspaceIsolation::CleanScratch as i32,
-                    })),
-                },
-                None,
-            ),
-            SwarmIsolationPolicy::PerSessionMicroVm => (
-                pb::SessionPolicy {
-                    mode: Some(pb::session_policy::Mode::FreshSandbox(pb::FreshSandbox {
-                        min_tier: pb::SandboxTier::MicroVm as i32,
-                        teardown_on_complete: Some(true),
-                    })),
-                },
-                Some(pb::SandboxTier::MicroVm as i32),
-            ),
-        };
-
-        let submit_req = pb::SubmitTaskRequest {
-            task: Some(pb::TaskRequest {
-                task_id: String::new(),
-                tenant_id: Some(ctx.agent_id.clone()),
-                harness: Some(primary_harness),
-                fallback_harnesses,
-                prompt,
-                policy: Some(session_policy),
-                multi_tenant: false,
-                min_tier,
-                required_capabilities: None,
-                priority: 0,
-                model: self.model.clone(),
-                workspace: None,
-                env: child_env,
-                timeout_ms: Some(timeout_ms),
-                budget_micro_usd: None,
-                payer: pb::PayerMode::ByokApi as i32,
-                capsule: None,
-                metadata,
-            }),
-            wait: false,
-        };
+        let mut task_req = TaskRequest::new(primary_harness, prompt);
+        task_req.task_id = TaskId::new(String::new());
+        task_req.tenant_id = Some(ctx.agent_id.clone());
+        task_req.fallback_harnesses = fallback_harnesses;
+        task_req.model = self.model.clone();
+        task_req.env = child_env;
+        task_req.timeout_ms = Some(timeout_ms);
+        task_req.payer = PayerMode::ByokApi;
+        task_req.metadata = metadata;
+        match self.isolation_policy {
+            SwarmIsolationPolicy::SharedSandbox => {
+                task_req.policy = SessionPolicy::FreshSession {
+                    reuse_warm_sandbox: true,
+                    workspace_mode: WorkspaceIsolation::CleanScratch,
+                };
+                task_req.isolation_mode = Some(IsolationMode::SharedSandbox);
+            }
+            SwarmIsolationPolicy::PerSessionMicroVm => {
+                task_req.policy = SessionPolicy::FreshSandbox {
+                    min_tier: SandboxTier::MicroVm,
+                    teardown_on_complete: true,
+                };
+                task_req.min_tier = Some(SandboxTier::MicroVm);
+                task_req.isolation_mode = Some(IsolationMode::PerSessionMicroVm);
+                task_req.sandbox_tier = Some(SandboxTier::MicroVm);
+            }
+        }
 
         let submitted: pb::SubmitTaskResponse =
-            self.call_protobuf(RPC_SUBMIT_TASK_PATH, &submit_req).await?;
+            match (self.agent_ai_api_key.as_ref(), self.swarm_client.as_ref()) {
+                (None, Some(client)) => {
+                    let _ = self.build_rpc_headers()?;
+                    client
+                        .submit_task(&task_req, false)
+                        .await
+                        .map_err(|e| self.map_swarm_client_error(e))?
+                }
+                _ => {
+                    let submit_req = pb::SubmitTaskRequest {
+                        task: Some(task_request_to_pb(&task_req)),
+                        wait: false,
+                    };
+                    self.call_protobuf(rpc_paths::SUBMIT_TASK, &submit_req)
+                        .await?
+                }
+            };
         let task_result = self
             .await_task_completion(&submitted.task_id, submitted.result)
             .await?;
@@ -1342,7 +1014,10 @@ mod tests {
     #[test]
     fn sanitized_swarm_env_strips_broker_and_api_keys() {
         let dirty = vec![
-            ("ALPACA_API_KEY".to_string(), "PK1234567890ABCDEFGH".to_string()),
+            (
+                "ALPACA_API_KEY".to_string(),
+                "PK1234567890ABCDEFGH".to_string(),
+            ),
             (
                 "ALPACA_SECRET_KEY".to_string(),
                 "super_secret_broker_key_1234567890".to_string(),
@@ -1390,41 +1065,37 @@ mod tests {
 
     #[test]
     fn protobuf_roundtrip_matches_swarm_proto_wire_tags() {
+        let mut domain_req = TaskRequest::new(HarnessKind::AcpV1, "decide");
+        domain_req.task_id = TaskId::new("tsk_1");
+        domain_req.tenant_id = Some("ag_1".to_string());
+        domain_req.policy = SessionPolicy::FreshSession {
+            reuse_warm_sandbox: true,
+            workspace_mode: WorkspaceIsolation::CleanScratch,
+        };
+        domain_req.timeout_ms = Some(120_000);
+        domain_req.payer = PayerMode::ByokApi;
+        domain_req.isolation_mode = Some(IsolationMode::PerSessionMicroVm);
+        domain_req.sandbox_tier = Some(SandboxTier::MicroVm);
+
         let req = pb::SubmitTaskRequest {
-            task: Some(pb::TaskRequest {
-                task_id: "tsk_1".to_string(),
-                tenant_id: Some("ag_1".to_string()),
-                harness: Some(SwarmHarness::Acp.to_pb_harness()),
-                fallback_harnesses: vec![],
-                prompt: "decide".to_string(),
-                policy: Some(pb::SessionPolicy {
-                    mode: Some(pb::session_policy::Mode::FreshSession(pb::FreshSession {
-                        reuse_warm_sandbox: Some(true),
-                        workspace_mode: pb::WorkspaceIsolation::CleanScratch as i32,
-                    })),
-                }),
-                multi_tenant: false,
-                min_tier: None,
-                required_capabilities: None,
-                priority: 0,
-                model: None,
-                workspace: None,
-                env: BTreeMap::new(),
-                timeout_ms: Some(120_000),
-                budget_micro_usd: None,
-                payer: pb::PayerMode::ByokApi as i32,
-                capsule: None,
-                metadata: BTreeMap::new(),
-            }),
+            task: Some(task_request_to_pb(&domain_req)),
             wait: false,
         };
         let encoded = req.encode_to_vec();
         let decoded = pb::SubmitTaskRequest::decode(encoded.as_slice()).unwrap();
         assert_eq!(req, decoded);
+        let decoded_task = decoded.task.unwrap();
         assert_eq!(
-            decoded.task.unwrap().harness.unwrap().kind,
+            decoded_task.harness.clone().unwrap().kind,
             pb::HarnessKind::AcpV1 as i32
         );
+        let roundtripped = agent_swarm_proto::task_request_from_pb(decoded_task).unwrap();
+        assert_eq!(
+            roundtripped.isolation_mode,
+            Some(IsolationMode::PerSessionMicroVm)
+        );
+        assert_eq!(roundtripped.sandbox_tier, Some(SandboxTier::MicroVm));
+        assert_eq!(roundtripped.payer, PayerMode::ByokApi);
     }
 
     #[test]
@@ -1493,6 +1164,10 @@ mod tests {
             market_session: None,
             permission_summary: None,
             permission_feedback: vec![],
+            unprotected_holdings: vec![],
+            wash_sale_cooldowns: vec![],
+            watched_symbols: vec![],
+            option_chains: BTreeMap::new(),
         };
         let err = build_swarm_prompt(&ctx, "agent_codex").unwrap_err();
         assert!(matches!(err, AdapterError::Configuration(_)));
@@ -1557,6 +1232,10 @@ mod tests {
             market_session: None,
             permission_summary: None,
             permission_feedback: vec![],
+            unprotected_holdings: vec![],
+            wash_sale_cooldowns: vec![],
+            watched_symbols: vec![],
+            option_chains: BTreeMap::new(),
         };
 
         let prompt = build_swarm_prompt(&ctx, "agent_acp").unwrap();
@@ -1594,5 +1273,399 @@ mod tests {
         assert!(prompt.contains("\"w4\"") && !prompt.contains("\"w5\""));
         assert!(prompt.contains("\"r3\"") && !prompt.contains("\"r4\""));
         assert!(prompt.contains("\"s5\"") && !prompt.contains("\"s6\""));
+    }
+
+    async fn spawn_test_pb_server<F>(handler: F) -> std::net::SocketAddr
+    where
+        F: Fn(String, BTreeMap<String, String>, Vec<u8>) -> (u16, &'static str, Vec<u8>)
+            + Send
+            + Sync
+            + 'static,
+    {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let h = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let h = Arc::clone(&h);
+                        async move {
+                            let path = req.uri().path().to_string();
+                            let mut headers = BTreeMap::new();
+                            for (k, v) in req.headers() {
+                                if let Ok(s) = v.to_str() {
+                                    headers.insert(k.as_str().to_ascii_lowercase(), s.to_string());
+                                }
+                            }
+                            let body = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes().to_vec())
+                                .unwrap_or_default();
+                            let (status, ct, resp_body) = h(path, headers, body);
+                            let resp = Response::builder()
+                                .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
+                                .header("content-type", ct)
+                                .body(Full::new(Bytes::from(resp_body)))
+                                .unwrap();
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+        addr
+    }
+
+    fn minimal_cycle_context() -> CycleContext {
+        let tpl = parse_template_markdown(
+            "---\nname: Swarm Test\nslug: swarm-test\n---\nEvaluate NVDA cleanly.",
+        )
+        .unwrap();
+        CycleContext {
+            run_id: "run-swarm-reg".into(),
+            agent_id: "ag-swarm-reg".into(),
+            template: tpl,
+            account: AccountSnapshot {
+                equity_nav: FixedDecimal::from_f64_checked(100_000.0).unwrap(),
+                cash: FixedDecimal::from_f64_checked(100_000.0).unwrap(),
+                buying_power: FixedDecimal::from_f64_checked(100_000.0).unwrap(),
+                ..AccountSnapshot::default()
+            },
+            open_orders: vec![],
+            quotes: BTreeMap::new(),
+            ground_truth: BTreeMap::new(),
+            desk_cards: BTreeMap::new(),
+            symbols: vec!["NVDA".into()],
+            benchmark_symbol: "SPY".into(),
+            risk_policy: RiskPolicy::default(),
+            market_session: None,
+            permission_summary: None,
+            permission_feedback: vec![],
+            unprotected_holdings: vec![],
+            wash_sale_cooldowns: vec![],
+            watched_symbols: vec![],
+            option_chains: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_swarm_client_path_probes_health_resolves_auto_harness_and_closes_session() {
+        use std::sync::{Arc, Mutex};
+
+        let recorded_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded_tasks = Arc::new(Mutex::new(Vec::<pb::TaskRequest>::new()));
+        let paths_ref = Arc::clone(&recorded_paths);
+        let tasks_ref = Arc::clone(&recorded_tasks);
+        let token = "swarm_client_token_0123456789";
+
+        let decision_json = json!({
+            "orders": [],
+            "run_analysis": {
+                "schema_version": 1,
+                "decision_mode": "agent_swarm",
+                "executive_summary": "Standing pat."
+            },
+            "cited_metrics": {},
+            "ground_truth_snapshot_id": "gt-001"
+        })
+        .to_string();
+
+        let addr = spawn_test_pb_server(move |path, headers, body| {
+            paths_ref.lock().unwrap().push(path.clone());
+            if path == "/healthz" {
+                return (
+                    200,
+                    "application/json",
+                    br#"{"status":"ok","version":"0.2.0"}"#.to_vec(),
+                );
+            }
+            assert_eq!(
+                headers.get("authorization").map(String::as_str),
+                Some("Bearer swarm_client_token_0123456789")
+            );
+            assert!(!headers.contains_key("x-agent-ai-api-key"));
+            if path == rpc_paths::GET_POOL_STATUS {
+                let pool = pb::PoolStatus {
+                    slots: vec![
+                        pb::SlotStatus {
+                            slot_id: "slot-idle".into(),
+                            harness: Some(pb::Harness {
+                                kind: pb::HarnessKind::AcpV1 as i32,
+                                custom_name: String::new(),
+                            }),
+                            tier: pb::SandboxTier::Gvisor as i32,
+                            state: pb::SlotState::Idle as i32,
+                            session_id: None,
+                            tasks_served: 2,
+                            dedicated: false,
+                        },
+                        pb::SlotStatus {
+                            slot_id: "slot-busy".into(),
+                            harness: Some(pb::Harness {
+                                kind: pb::HarnessKind::Codex as i32,
+                                custom_name: String::new(),
+                            }),
+                            tier: pb::SandboxTier::Container as i32,
+                            state: pb::SlotState::Busy as i32,
+                            session_id: Some("ses-busy".into()),
+                            tasks_served: 5,
+                            dedicated: false,
+                        },
+                    ],
+                    queue_depth: 1,
+                    live_sessions: 1,
+                };
+                (200, PROTOBUF_CONTENT_TYPE, pool.encode_to_vec())
+            } else if path == rpc_paths::SUBMIT_TASK {
+                let sub = pb::SubmitTaskRequest::decode(body.as_slice()).unwrap();
+                tasks_ref.lock().unwrap().push(sub.task.unwrap());
+                let resp = pb::SubmitTaskResponse {
+                    task_id: "tsk_client_1".into(),
+                    events_url: String::new(),
+                    status_url: String::new(),
+                    result: None,
+                };
+                (200, PROTOBUF_CONTENT_TYPE, resp.encode_to_vec())
+            } else if path == rpc_paths::GET_TASK {
+                let req = pb::GetTaskRequest::decode(body.as_slice()).unwrap();
+                assert_eq!(req.task_id, "tsk_client_1");
+                let resp = pb::TaskStatusResponse {
+                    task_id: "tsk_client_1".into(),
+                    state: pb::TaskState::Completed as i32,
+                    result: Some(pb::TaskResult {
+                        task_id: "tsk_client_1".into(),
+                        session_id: "ses_client_1".into(),
+                        slot_id: "slot-idle".into(),
+                        harness: Some(pb::Harness {
+                            kind: pb::HarnessKind::AcpV1 as i32,
+                            custom_name: String::new(),
+                        }),
+                        tier: pb::SandboxTier::Gvisor as i32,
+                        status: pb::TaskStatus::Completed as i32,
+                        output: decision_json.clone(),
+                        error: None,
+                        fence: 1,
+                        usage: None,
+                        auth_slot: None,
+                        loss_report: None,
+                        last_event_seq: 1,
+                    }),
+                    error: None,
+                };
+                (200, PROTOBUF_CONTENT_TYPE, resp.encode_to_vec())
+            } else if path == rpc_paths::CLOSE_SESSION {
+                let req = pb::CloseSessionRequest::decode(body.as_slice()).unwrap();
+                assert_eq!(req.session_id, "ses_client_1");
+                (
+                    200,
+                    PROTOBUF_CONTENT_TYPE,
+                    pb::CloseSessionResponse { closed: true }.encode_to_vec(),
+                )
+            } else {
+                (404, "text/plain", b"not found".to_vec())
+            }
+        })
+        .await;
+
+        let adapter = AgentSwarmAdapter::new(
+            SwarmAdapterMode::Swarm,
+            format!("http://{addr}"),
+            SwarmHarness::Auto,
+            None,
+            Some(token.to_string()),
+        )
+        .unwrap()
+        .with_poll_interval(Duration::from_millis(5));
+        assert!(adapter.swarm_client.is_some());
+
+        let health = adapter.probe_health().await.unwrap();
+        assert_eq!(health.healthz_status, "ok");
+        assert_eq!(health.slots_total, 2);
+        assert_eq!(health.idle_slots, 1);
+        assert_eq!(health.busy_slots, 1);
+        assert_eq!(health.queue_depth, 1);
+        assert_eq!(health.live_sessions, 1);
+
+        let ctx = minimal_cycle_context();
+        let decision = adapter.decide(&ctx).await.unwrap();
+        assert!(decision.orders.is_empty());
+
+        let tasks = recorded_tasks.lock().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(
+            tasks[0].harness.as_ref().unwrap().kind,
+            pb::HarnessKind::AcpV1 as i32
+        );
+        assert_eq!(
+            tasks[0].isolation_mode,
+            Some(pb::IsolationMode::SharedSandbox as i32)
+        );
+        assert!(recorded_paths
+            .lock()
+            .unwrap()
+            .contains(&rpc_paths::CLOSE_SESSION.to_string()));
+    }
+
+    #[tokio::test]
+    async fn agent_swarm_redacts_secrets_in_http_errors_closes_failed_sessions_and_cancels_timeouts(
+    ) {
+        use std::sync::{Arc, Mutex};
+
+        let secret_tok = "swarm_canary_tok_ABCDEF123456";
+        let closed_sessions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cancelled_tasks = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mode = Arc::new(Mutex::new("http_err"));
+
+        let closed_ref = Arc::clone(&closed_sessions);
+        let cancel_ref = Arc::clone(&cancelled_tasks);
+        let mode_ref = Arc::clone(&mode);
+
+        let addr = spawn_test_pb_server(move |path, _headers, body| {
+            let current = *mode_ref.lock().unwrap();
+            if current == "http_err" && path == rpc_paths::GET_POOL_STATUS {
+                let err = pb::ApiError {
+                    code: "UNAUTHORIZED".into(),
+                    message: format!("rejected token {secret_tok}"),
+                };
+                return (401, PROTOBUF_CONTENT_TYPE, err.encode_to_vec());
+            }
+            if path == rpc_paths::SUBMIT_TASK {
+                let resp = pb::SubmitTaskResponse {
+                    task_id: format!("tsk_{current}"),
+                    events_url: String::new(),
+                    status_url: String::new(),
+                    result: None,
+                };
+                return (200, PROTOBUF_CONTENT_TYPE, resp.encode_to_vec());
+            }
+            if path == rpc_paths::GET_TASK {
+                if current == "task_failed" {
+                    let resp = pb::TaskStatusResponse {
+                        task_id: "tsk_task_failed".into(),
+                        state: pb::TaskState::Failed as i32,
+                        result: Some(pb::TaskResult {
+                            task_id: "tsk_task_failed".into(),
+                            session_id: "ses_fail_cleanup".into(),
+                            slot_id: "slot-0".into(),
+                            harness: Some(pb::Harness {
+                                kind: pb::HarnessKind::Codex as i32,
+                                custom_name: String::new(),
+                            }),
+                            tier: pb::SandboxTier::Container as i32,
+                            status: pb::TaskStatus::Failed as i32,
+                            output: String::new(),
+                            error: None,
+                            fence: 1,
+                            usage: None,
+                            auth_slot: None,
+                            loss_report: None,
+                            last_event_seq: 1,
+                        }),
+                        error: Some(pb::ApiError {
+                            code: "HARNESS_ERROR".into(),
+                            message: format!("boom with {secret_tok}"),
+                        }),
+                    };
+                    return (200, PROTOBUF_CONTENT_TYPE, resp.encode_to_vec());
+                }
+                let resp = pb::TaskStatusResponse {
+                    task_id: "tsk_timeout".into(),
+                    state: pb::TaskState::Running as i32,
+                    result: None,
+                    error: None,
+                };
+                return (200, PROTOBUF_CONTENT_TYPE, resp.encode_to_vec());
+            }
+            if path == rpc_paths::CLOSE_SESSION {
+                let req = pb::CloseSessionRequest::decode(body.as_slice()).unwrap();
+                closed_ref.lock().unwrap().push(req.session_id);
+                return (
+                    200,
+                    PROTOBUF_CONTENT_TYPE,
+                    pb::CloseSessionResponse { closed: true }.encode_to_vec(),
+                );
+            }
+            if path == rpc_paths::CANCEL_TASK {
+                let req = pb::CancelTaskRequest::decode(body.as_slice()).unwrap();
+                cancel_ref.lock().unwrap().push(req.task_id);
+                return (
+                    200,
+                    PROTOBUF_CONTENT_TYPE,
+                    pb::CancelResponse { cancelled: true }.encode_to_vec(),
+                );
+            }
+            (404, "text/plain", b"not found".to_vec())
+        })
+        .await;
+
+        let adapter = AgentSwarmAdapter::new(
+            SwarmAdapterMode::Codex,
+            format!("http://{addr}"),
+            SwarmHarness::Codex,
+            None,
+            Some(secret_tok.to_string()),
+        )
+        .unwrap()
+        .with_timeout(Duration::from_millis(60))
+        .with_poll_interval(Duration::from_millis(10));
+
+        // 1. Protobuf ApiError redacts token and preserves code: message formatting.
+        let pool_err = adapter.get_pool_status().await.unwrap_err();
+        let pool_msg = pool_err.to_string();
+        assert!(matches!(
+            pool_err,
+            AdapterError::HttpStatus { status: 401, .. }
+        ));
+        assert!(pool_msg.contains("UNAUTHORIZED"));
+        assert!(!pool_msg.contains(secret_tok));
+
+        // 2. Failed task closes session and redacts token from Process error.
+        *mode.lock().unwrap() = "task_failed";
+        let ctx = minimal_cycle_context();
+        let fail_err = adapter.decide(&ctx).await.unwrap_err();
+        let fail_msg = fail_err.to_string();
+        assert!(matches!(fail_err, AdapterError::Process(_)));
+        assert!(fail_msg.contains("HARNESS_ERROR"));
+        assert!(!fail_msg.contains(secret_tok));
+        assert_eq!(
+            closed_sessions.lock().unwrap().as_slice(),
+            ["ses_fail_cleanup"]
+        );
+
+        // 3. Timed-out task issues CancelTask before returning AdapterError::Timeout.
+        *mode.lock().unwrap() = "timeout";
+        let timeout_err = adapter.decide(&ctx).await.unwrap_err();
+        assert!(matches!(timeout_err, AdapterError::Timeout(_)));
+        assert_eq!(cancelled_tasks.lock().unwrap().as_slice(), ["tsk_timeout"]);
+    }
+
+    #[test]
+    fn https_private_swarm_endpoint_constructs_adapter_without_plain_http_rejection() {
+        let adapter = AgentSwarmAdapter::new(
+            SwarmAdapterMode::Swarm,
+            "https://agent-swarm:8443/",
+            SwarmHarness::Auto,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(adapter.endpoint(), "https://agent-swarm:8443");
+        assert!(adapter.swarm_client.is_none());
     }
 }

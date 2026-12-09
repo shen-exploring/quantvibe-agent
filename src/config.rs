@@ -29,6 +29,11 @@ pub const DEFAULT_MCP_EXTERNAL_BIND: &str = "127.0.0.1:8787";
 pub const DEFAULT_UI_BIND: &str = "127.0.0.1:8787";
 pub const DEFAULT_APPROVAL_TTL_SECONDS: u64 = 900;
 pub const DEFAULT_SCHEDULE_MODE: &str = "23_5";
+pub const DEFAULT_EXIT_MONITOR_INTERVAL_SECS: u64 = 60;
+
+fn default_exit_monitor_interval_secs() -> u64 {
+    DEFAULT_EXIT_MONITOR_INTERVAL_SECS
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -268,6 +273,12 @@ pub struct RiskOverrides {
     /// Mandatory broker-native GTC bracket protection (TP + SL) on opening equity entries (defaults `true`).
     #[serde(default)]
     pub require_bracket_on_entry: Option<bool>,
+    /// Automatically place resting exit orders immediately when opening equity/option orders fill (defaults `true`).
+    #[serde(default)]
+    pub auto_place_exit_orders: Option<bool>,
+    /// IRS 30-day wash-sale guard policy (`block` default | `warn` | `off`).
+    #[serde(default)]
+    pub wash_sale_policy: Option<crate::wash_sale::WashSalePolicy>,
 }
 
 /// Non-secret BYOA agent configuration aligned with `ByoaAgentConfigProto`.
@@ -299,6 +310,18 @@ pub struct AgentConfig {
     pub trade_gateway_url: Option<String>,
     /// Local Web UI bind address (default `127.0.0.1:8787`).
     pub ui_bind: String,
+    /// Optional dedicated internal bind address for `POST /v1/callbacks/order-filled` (enables
+    /// immediate signed fill callbacks even when running headless with `--no-ui`).
+    #[serde(default)]
+    pub callback_bind: Option<String>,
+    /// Public/internal URL advertised to `trade-gateway` (`POST /v1/callbacks/register`) for
+    /// immediate programmatic fill callbacks (e.g. `http://quant-agent:8787/v1/callbacks/order-filled`).
+    #[serde(default)]
+    pub fill_callback_url: Option<String>,
+    /// Independent high-frequency background fill monitor polling cadence in seconds (default `60`s,
+    /// active whenever unfilled `PendingExitPlan` entries exist; decoupled from AI `interval_seconds`).
+    #[serde(default = "default_exit_monitor_interval_secs")]
+    pub exit_monitor_interval_secs: u64,
     /// When `true`, syncs all closed fills on a dedicated single-agent broker account regardless of `client_order_id` prefix.
     pub sync_all_account_fills: bool,
     /// Prompt composition mode (`bundled_plus_modules` default vs `custom_override`).
@@ -324,6 +347,11 @@ pub struct AgentConfig {
     pub confirm_live_trading: bool,
     /// Restricts outbound QuantVibe API/MCP upload targets (`local_only` vs `allowlist`).
     pub upload_policy: UploadPolicy,
+    /// Permits anonymous read-only QuantVibe Platform requests (`quotes`, `discover`,
+    /// `ground-truth`, `templates`, `mcp`) when `upload_policy == LocalOnly` against a validated
+    /// local QuantVibe Platform (e.g. Public Edition on `http://127.0.0.1:8501`).
+    /// Enabled automatically by `QUANTVIBE_LOCAL_ONLY=1`; strictly ignored for any non-local host.
+    pub allow_local_anonymous_reads: bool,
     /// Optional explicit host allowlist when `upload_policy == Allowlist`.
     pub allowed_upload_hosts: Vec<String>,
     /// Optional local file whose mere presence engages the dynamic kill-switch.
@@ -382,6 +410,9 @@ impl fmt::Debug for AgentConfig {
             .field("broker", &self.broker)
             .field("trade_gateway_url", &self.trade_gateway_url)
             .field("ui_bind", &self.ui_bind)
+            .field("callback_bind", &self.callback_bind)
+            .field("fill_callback_url", &self.fill_callback_url)
+            .field("exit_monitor_interval_secs", &self.exit_monitor_interval_secs)
             .field("sync_all_account_fills", &self.sync_all_account_fills)
             .field("prompt_mode", &self.prompt_mode)
             .field("enabled_prompt_modules", &self.enabled_prompt_modules)
@@ -400,6 +431,7 @@ impl fmt::Debug for AgentConfig {
             .field("risk_overrides", &self.risk_overrides)
             .field("confirm_live_trading", &self.confirm_live_trading)
             .field("upload_policy", &self.upload_policy)
+            .field("allow_local_anonymous_reads", &self.allow_local_anonymous_reads)
             .field("allowed_upload_hosts", &self.allowed_upload_hosts)
             .field("kill_switch_file", &self.kill_switch_file)
             .field("kill_switch_allow_risk_reducing", &self.kill_switch_allow_risk_reducing)
@@ -435,6 +467,9 @@ impl Default for AgentConfig {
             broker: Some(BrokerKind::Alpaca),
             trade_gateway_url: None,
             ui_bind: DEFAULT_UI_BIND.to_string(),
+            callback_bind: None,
+            fill_callback_url: None,
+            exit_monitor_interval_secs: DEFAULT_EXIT_MONITOR_INTERVAL_SECS,
             sync_all_account_fills: false,
             prompt_mode: crate::ui_config::PromptMode::BundledPlusModules,
             enabled_prompt_modules: Vec::new(),
@@ -450,6 +485,7 @@ impl Default for AgentConfig {
             risk_overrides: RiskOverrides::default(),
             confirm_live_trading: false,
             upload_policy: UploadPolicy::Allowlist,
+            allow_local_anonymous_reads: false,
             allowed_upload_hosts: Vec::new(),
             kill_switch_file: None,
             kill_switch_allow_risk_reducing: true,
@@ -731,6 +767,31 @@ impl AgentConfig {
                 "require_bracket_on_entry" | "require_protective_exit_on_entry" => {
                     cfg.risk_overrides.require_bracket_on_entry = Some(value.expect_bool(&key)?);
                 }
+                "auto_place_exit_orders" => {
+                    cfg.risk_overrides.auto_place_exit_orders = Some(value.expect_bool(&key)?);
+                }
+                "wash_sale_policy" => {
+                    let s = value.expect_string(&key)?;
+                    let parsed = crate::wash_sale::WashSalePolicy::parse_str(&s).map_err(
+                        |reason| ConfigError::InvalidField {
+                            field: key.clone(),
+                            value: s,
+                            reason,
+                        },
+                    )?;
+                    cfg.risk_overrides.wash_sale_policy = Some(parsed);
+                }
+                "callback_bind" => {
+                    let s = value.expect_string(&key)?;
+                    cfg.callback_bind = (!s.trim().is_empty()).then_some(s);
+                }
+                "fill_callback_url" => {
+                    let s = value.expect_string(&key)?;
+                    cfg.fill_callback_url = (!s.trim().is_empty()).then_some(s);
+                }
+                "exit_monitor_interval_secs" => {
+                    cfg.exit_monitor_interval_secs = value.expect_u64(&key)?;
+                }
                 "allow_off_hours_paper_orders" => {
                     cfg.risk_overrides.allow_off_hours_paper_orders =
                         Some(value.expect_bool(&key)?);
@@ -951,7 +1012,8 @@ impl AgentConfig {
                 }
             })?;
         }
-        // QUANTVIBE_LOCAL_ONLY=1|true is a one-way hardening lock that forces local_only mode.
+        // QUANTVIBE_LOCAL_ONLY=1|true is a one-way hardening lock that forces local_only mode
+        // and enables anonymous read-only calls to a validated local QuantVibe Platform (Public Edition).
         if let Some(v) = non_empty_env(env, "QUANTVIBE_LOCAL_ONLY") {
             let lock_local = parse_bool_str(&v).map_err(|reason| ConfigError::InvalidField {
                 field: "QUANTVIBE_LOCAL_ONLY".to_string(),
@@ -960,7 +1022,16 @@ impl AgentConfig {
             })?;
             if lock_local {
                 self.upload_policy = UploadPolicy::LocalOnly;
+                self.allow_local_anonymous_reads = true;
             }
+        }
+        if let Some(v) = non_empty_env(env, "QUANTVIBE_ALLOW_LOCAL_ANONYMOUS_READS") {
+            self.allow_local_anonymous_reads =
+                parse_bool_str(&v).map_err(|reason| ConfigError::InvalidField {
+                    field: "QUANTVIBE_ALLOW_LOCAL_ANONYMOUS_READS".to_string(),
+                    value: v,
+                    reason,
+                })?;
         }
         if let Some(v) = non_empty_env(env, "QUANTVIBE_KILL_SWITCH_FILE") {
             self.kill_switch_file = Some(v);
@@ -1009,6 +1080,38 @@ impl AgentConfig {
                 reason,
             })?;
             self.risk_overrides.require_bracket_on_entry = Some(req_bracket);
+        }
+        if let Some(v) = non_empty_env(env, "QUANTVIBE_AUTO_PLACE_EXIT_ORDERS") {
+            let auto_exit = parse_bool_str(&v).map_err(|reason| ConfigError::InvalidField {
+                field: "QUANTVIBE_AUTO_PLACE_EXIT_ORDERS".to_string(),
+                value: v,
+                reason,
+            })?;
+            self.risk_overrides.auto_place_exit_orders = Some(auto_exit);
+        }
+        if let Some(v) = non_empty_env(env, "QUANTVIBE_WASH_SALE_POLICY") {
+            let parsed = crate::wash_sale::WashSalePolicy::parse_str(&v).map_err(|reason| {
+                ConfigError::InvalidField {
+                    field: "QUANTVIBE_WASH_SALE_POLICY".to_string(),
+                    value: v,
+                    reason,
+                }
+            })?;
+            self.risk_overrides.wash_sale_policy = Some(parsed);
+        }
+        if let Some(v) = non_empty_env(env, "QUANTVIBE_CALLBACK_BIND") {
+            self.callback_bind = Some(v);
+        }
+        if let Some(v) = non_empty_env(env, "QUANTVIBE_FILL_CALLBACK_URL") {
+            self.fill_callback_url = Some(v);
+        }
+        if let Some(v) = non_empty_env(env, "QUANTVIBE_EXIT_MONITOR_INTERVAL_SECS") {
+            self.exit_monitor_interval_secs =
+                v.parse::<u64>().map_err(|e| ConfigError::InvalidField {
+                    field: "QUANTVIBE_EXIT_MONITOR_INTERVAL_SECS".to_string(),
+                    value: v,
+                    reason: e.to_string(),
+                })?;
         }
         Ok(())
     }

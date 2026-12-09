@@ -1,0 +1,99 @@
+# QuantVibe 3-Container Socketless `agent-swarm` + ACP OAuth Sidecar Overlay
+#
+# ZERO-DOCKER-SOCKET GUARANTEE:
+#   `agent-acp` runs `agent-swarmd` in socketless `local_process` (or `os_sandbox`
+#   with `bwrap: true` on hosts permitting user namespaces) tier INSIDE this
+#   hardened container. It NEVER mounts `/var/run/docker.sock` and NEVER requires
+#   `docker-socket-proxy` or privileged mode — making it safe and compatible with
+#   Synology DSM Container Manager, TrueNAS SCALE, Unraid, and hardened Linux hosts.
+#
+# STRICT 3-WAY SECRET & NETWORK ISOLATION:
+#   1. `quantvibe-trade-gateway` (`trade-exec-net` + `broker-egress`):
+#        Holds ONLY broker API keys (write-only 0600 vault). Cannot reach `agent-acp`.
+#   2. `quant-agent` (`platform-egress` + `trade-exec-net` + `agent-llm-net`):
+#        Holds ONLY optional `QUANTVIBE_API_KEY`, `TRADE_GATEWAY_TOKEN`, and
+#        `QUANTVIBE_SWARM_TOKEN`. Holds ZERO broker keys and ZERO LLM/OAuth secrets
+#        (`QUANTVIBE_STRICT_SWARM_ONLY=1`).
+#   3. `agent-acp` (`agent-llm-net` [internal] + `llm-egress`):
+#        Holds ONLY your read-only mounted ACP CLI OAuth session JSON (`./acp-auth`),
+#        staged into `0700` tmpfs at runtime. Zero host ports published; cannot reach
+#        `quantvibe-trade-gateway` or broker APIs.
+#
+# Prerequisites:
+#   1. cp agent-swarm.config.example.json agent-swarm.config.json
+#   2. Place ONLY your logged-in ACP CLI OAuth session JSON file in `./acp-auth/`
+#      (directory `0700`, file `0600`, readable by UID/GID 1000:1000).
+#   3. Set `QUANTVIBE_SWARM_TOKEN` (`openssl rand -hex 24`) and `AGENT_ACP_IMAGE`
+#      (your local image combining `agent-swarmd` + your installed ACP-compatible CLI)
+#      in `.env` (`chmod 0600 .env`).
+#   4. Launch:
+#        docker compose -f docker-compose.byoa.yml -f docker-compose.swarm-acp.yml up -d
+#
+# Full walkthrough (Docker Compose SSH + Synology DSM Container Manager UI):
+#   docs/synology-nas-setup.md
+
+services:
+  quant-agent:
+    depends_on:
+      - agent-acp
+    environment:
+      QUANTVIBE_ADAPTER: ${QUANTVIBE_ADAPTER:-agent_acp}
+      QUANTVIBE_SWARM_ENDPOINT: ${QUANTVIBE_SWARM_ENDPOINT:-http://agent-acp:7777}
+      QUANTVIBE_SWARM_HARNESS: ${QUANTVIBE_SWARM_HARNESS:-acp}
+      QUANTVIBE_SWARM_TOKEN: ${QUANTVIBE_SWARM_TOKEN:?set QUANTVIBE_SWARM_TOKEN in .env}
+      QUANTVIBE_SWARM_ISOLATION_POLICY: ${QUANTVIBE_SWARM_ISOLATION_POLICY:-shared_sandbox}
+      QUANTVIBE_STRICT_SWARM_ONLY: ${QUANTVIBE_STRICT_SWARM_ONLY:-1}
+    networks:
+      - platform-egress
+      - trade-exec-net
+      - agent-llm-net
+
+  agent-acp:
+    # NOTE: `agent-swarm` never bundles third-party proprietary CLI binaries.
+    # Build or point `AGENT_ACP_IMAGE` in `.env` at your operator image containing
+    # `agent-swarmd` + your installed ACP-compatible CLI + OAuth staging wrapper
+    # (see docs/synology-nas-setup.md#step-42--prepare-your-agent-acp-sidecar-image-agent_acp_image).
+    image: ${AGENT_ACP_IMAGE:-ghcr.io/omnisolo-llc/agent-swarmd:latest}
+    container_name: agent-acp
+    user: "1000:1000"
+    command:
+      - "--allow-remote"
+      - "--token-env"
+      - "AGENT_SWARM_TOKEN"
+      - "--state-dir"
+      - "/var/tmp/agent-swarm/state"
+    environment:
+      AGENT_SWARM_BIND: "0.0.0.0:7777"
+      AGENT_SWARM_TOKEN: "${QUANTVIBE_SWARM_TOKEN:?set QUANTVIBE_SWARM_TOKEN in .env}"
+      AGENT_SWARM_CONFIG: "/etc/agent-swarm/config.json"
+      HOME: "/var/tmp/agent-swarm"
+      XDG_STATE_HOME: "/var/tmp/agent-swarm/state"
+    # ZERO `/var/run/docker.sock` mount!
+    # `agent-swarmd` runs in socketless `local_process` / `os_sandbox` tier inside this container.
+    # NOTE: `LocalProcessProvider` clears daemon env vars (`env_clear()`) before spawning child
+    # harnesses, so your wrapper reads the `:ro` OAuth JSON directly from `/app/acp-auth`.
+    volumes:
+      - ./agent-swarm.config.json:/etc/agent-swarm/config.json:ro
+      - ./acp-auth:/app/acp-auth:ro
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=128m
+      - /var/tmp/agent-swarm:rw,nosuid,nodev,size=256m,uid=1000,gid=1000,mode=0700
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
+    # No host ports published: reachable ONLY from `quant-agent` over internal `agent-llm-net`.
+    networks:
+      - agent-llm-net
+      - llm-egress
+    restart: unless-stopped
+
+networks:
+  agent-llm-net:
+    driver: bridge
+    internal: true
+  llm-egress:
+    driver: bridge

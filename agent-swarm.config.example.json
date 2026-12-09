@@ -1,0 +1,21 @@
+{
+  "harnesses": [
+    {
+      "type": "acp_v1",
+      "program": "/usr/local/bin/acp-oauth-wrapper",
+      "args": []
+    }
+  ],
+  "warm_pools": [
+    {
+      "harness": "acp_v1",
+      "tier": "local_process",
+      "min_warm": 0,
+      "max_slots": 2
+    }
+  ],
+  "max_concurrent": 2,
+  "max_sessions_per_shared_sandbox": 2,
+  "enable_local_provider": true,
+  "bwrap": false
+}

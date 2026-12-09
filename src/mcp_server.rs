@@ -10,6 +10,9 @@ pub const READ_ONLY_MCP_TOOLS: &[&str] = &[
     "quantvibe_get_options_chain",
     "quantvibe_get_ground_truth",
     "quantvibe_get_desk_card",
+    "quantvibe_get_tactical_card",
+    "quantvibe_get_agent_watchlist",
+    "quantvibe_get_agent_focus",
     "quantvibe_get_template",
 ];
 
@@ -45,10 +48,28 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "quantvibe_discover_opportunities",
-            "description": "Read-only: Discover ranked market opportunities from QuantVibe research feeds.",
+            "description": "Read-only: Discover up to 50 multi-rank stock & ETF opportunities with deterministic quick summaries, customizable by strategy and focus categories.",
             "inputSchema": {
                 "type": "object",
-                "properties": {}
+                "properties": {
+                    "strategy": {
+                        "type": "string",
+                        "description": "Optional strategy lens (all, short_term_alpha, momentum, catalyst, tactical, value, etf_rotation)."
+                    },
+                    "categories": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional focus category IDs (e.g. [\"semiconductors_ai\", \"leveraged_inverse_etfs\"])."
+                    },
+                    "agent_id": {
+                        "type": "string",
+                        "description": "Optional AI trader agent_id to apply saved focus categories & anti-crowding diversity."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max picks to return (1..100, default 50)."
+                    }
+                }
             }
         }),
         json!({
@@ -83,6 +104,39 @@ pub fn tool_definitions() -> Vec<Value> {
                     "symbol": { "type": "string" }
                 },
                 "required": ["symbol"]
+            }
+        }),
+        json!({
+            "name": "quantvibe_get_tactical_card",
+            "description": "Read-only: Fetch deterministic TOS-1 tactical decision card for a symbol.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string" }
+                },
+                "required": ["symbol"]
+            }
+        }),
+        json!({
+            "name": "quantvibe_get_agent_watchlist",
+            "description": "Read-only: Fetch user-assigned watchlist symbols for an AI trader (analyzed on top of ranked discovery).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent_id": { "type": "string", "description": "Target AI trader agent_id (e.g. ag_live-personal)." }
+                },
+                "required": ["agent_id"]
+            }
+        }),
+        json!({
+            "name": "quantvibe_get_agent_focus",
+            "description": "Read-only: Fetch an AI trader's saved discovery focus categories and strategy lens.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent_id": { "type": "string", "description": "Target AI trader agent_id (e.g. ag_live-personal)." }
+                },
+                "required": ["agent_id"]
             }
         }),
         json!({
@@ -245,12 +299,35 @@ async fn dispatch_readonly_tool(
                 Err(e) => Ok(tool_err(format!("quantvibe_get_candlestick error: {e}"))),
             }
         }
-        "quantvibe_discover_opportunities" => match client.discover_opportunities().await {
-            Ok(v) => Ok(tool_ok(v)),
-            Err(e) => Ok(tool_err(format!(
-                "quantvibe_discover_opportunities error: {e}"
-            ))),
-        },
+        "quantvibe_discover_opportunities" => {
+            let strategy = args.get("strategy").and_then(Value::as_str);
+            let categories: Vec<String> = args
+                .get("categories")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let agent_id = args.get("agent_id").and_then(Value::as_str);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .or(Some(50));
+            match client
+                .discover_opportunities_for(strategy, &categories, agent_id, limit)
+                .await
+            {
+                Ok(v) => Ok(tool_ok(v)),
+                Err(e) => Ok(tool_err(format!(
+                    "quantvibe_discover_opportunities error: {e}"
+                ))),
+            }
+        }
         "quantvibe_get_options_chain" => {
             let Some(symbol) = args.get("symbol").and_then(Value::as_str) else {
                 return Err((-32602, "symbol is required".to_string()));
@@ -277,6 +354,50 @@ async fn dispatch_readonly_tool(
             match client.get_desk_card(symbol).await {
                 Ok(v) => Ok(tool_ok(v)),
                 Err(e) => Ok(tool_err(format!("quantvibe_get_desk_card error: {e}"))),
+            }
+        }
+        "quantvibe_get_tactical_card" => {
+            let Some(symbol) = args.get("symbol").and_then(Value::as_str) else {
+                return Err((-32602, "symbol is required".to_string()));
+            };
+            match client.get_tactical_card(symbol).await {
+                Ok(v) => Ok(tool_ok(v)),
+                Err(e) => Ok(tool_err(format!("quantvibe_get_tactical_card error: {e}"))),
+            }
+        }
+        "quantvibe_get_agent_watchlist" => {
+            let Some(agent_id) = args
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err((-32602, "agent_id is required".to_string()));
+            };
+            match client.get_agent_watchlist_and_focus(agent_id).await {
+                Ok(wl) => Ok(tool_ok(json!({
+                    "agent_id": agent_id,
+                    "symbols": wl.symbols,
+                    "watchlist": wl.symbols,
+                    "count": wl.symbols.len(),
+                    "focus_categories": wl.focus_categories,
+                    "focus_strategy": wl.focus_strategy,
+                }))),
+                Err(e) => Ok(tool_err(format!("quantvibe_get_agent_watchlist error: {e}"))),
+            }
+        }
+        "quantvibe_get_agent_focus" => {
+            let Some(agent_id) = args
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err((-32602, "agent_id is required".to_string()));
+            };
+            match client.get_agent_focus(agent_id).await {
+                Ok(val) => Ok(tool_ok(val)),
+                Err(e) => Ok(tool_err(format!("quantvibe_get_agent_focus error: {e}"))),
             }
         }
         "quantvibe_get_template" => {
@@ -383,7 +504,7 @@ mod tests {
         .unwrap();
         assert!(ping.get("result").is_some());
 
-        // Tools list has EXACTLY 7 read-only tools and zero broker/order tools
+        // Tools list has EXACTLY 9 read-only tools and zero broker/order tools
         let list = handle_jsonrpc_request(
             json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
             &client,
@@ -391,7 +512,7 @@ mod tests {
         .await
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), READ_ONLY_MCP_TOOLS.len());
         let names: Vec<&str> = tools
             .iter()
             .map(|t| t["name"].as_str().unwrap())

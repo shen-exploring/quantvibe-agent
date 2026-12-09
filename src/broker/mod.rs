@@ -54,6 +54,29 @@ pub struct OpenOrder {
     #[serde(default)]
     pub time_in_force: Option<String>,
     pub submitted_at_utc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_order_id: Option<String>,
+}
+
+/// Optional order replacement request sent to brokers (`PATCH /v1/orders/{id}`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplaceOrderRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity: Option<FixedDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_price: Option<FixedDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_price: Option<FixedDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_limit_price: Option<FixedDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trail: Option<FixedDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_in_force: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_order_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +212,8 @@ pub struct GatewayRiskClamp {
     pub allow_extended_hours: bool,
     pub require_approval: bool,
     pub require_bracket_on_entry: bool,
+    #[serde(default)]
+    pub wash_sale_policy: crate::wash_sale::WashSalePolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +223,8 @@ pub struct BrokerCapabilities {
     pub supports_short: bool,
     pub supports_fractional: bool,
     pub supports_extended_hours: bool,
+    pub supports_bracket_orders: bool,
+    pub supports_oco_orders: bool,
     pub supports_replace: bool,
     pub max_client_order_id_len: usize,
     pub dotted_share_class_symbols: bool,
@@ -211,6 +238,8 @@ impl Default for BrokerCapabilities {
             supports_short: true,
             supports_fractional: true,
             supports_extended_hours: true,
+            supports_bracket_orders: true,
+            supports_oco_orders: true,
             supports_replace: false,
             max_client_order_id_len: 64,
             dotted_share_class_symbols: true,
@@ -225,6 +254,28 @@ pub trait Broker: Send + Sync {
     async fn list_open_orders(&self) -> Result<Vec<OpenOrder>, BrokerError>;
 
     async fn cancel_order(&self, broker_order_ref: &str) -> Result<(), BrokerError>;
+
+    /// Atomically replaces a resting open order's limit/stop/stop-limit price or quantity.
+    async fn replace_order(
+        &self,
+        _broker_order_ref: &str,
+        _req: &ReplaceOrderRequest,
+    ) -> Result<OrderStatusSnapshot, BrokerError> {
+        Err(BrokerError::OrderRejected(
+            "broker does not support atomic order replace".to_string(),
+        ))
+    }
+
+    /// Registers a programmatic order-fill callback URL on the backing trade gateway (no-op on direct brokers).
+    async fn register_fill_callback(&self, _callback_url: &str) -> Result<(), BrokerError> {
+        Ok(())
+    }
+
+    /// Refreshes and returns live active broker plugin capabilities (e.g. `supports_bracket_orders`,
+    /// `supports_oco_orders`) from `trade_gateway` `/v1/plugins` when available.
+    async fn fetch_active_capabilities(&self) -> BrokerCapabilities {
+        self.capabilities()
+    }
 
     async fn get_order_status(
         &self,
@@ -246,6 +297,20 @@ pub trait Broker: Send + Sync {
         &self,
         agent_order_prefix: Option<&str>,
     ) -> Result<Vec<BrokerFill>, BrokerError>;
+
+    /// Lists trailing broker fills WITHOUT filtering out already-synced fill IDs so 30-day IRS
+    /// wash-sale cooldowns can always be reconstructed directly from broker truth even after a
+    /// local DB wipe or across multiple cycles.
+    async fn list_fills_for_wash_sale(&self) -> Result<Vec<BrokerFill>, BrokerError> {
+        self.list_recent_fills(None).await
+    }
+
+    /// Optional gateway-computed active 30-day wash-sale cooldowns (`GET /v1/wash-sales`).
+    async fn fetch_gateway_wash_sale_cooldowns(
+        &self,
+    ) -> Option<Vec<crate::wash_sale::WashSaleCooldown>> {
+        None
+    }
 
     async fn mark_fills_synced(&self, _client_fill_ids: &[String]) {}
 

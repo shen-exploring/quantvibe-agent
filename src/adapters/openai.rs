@@ -1,6 +1,8 @@
 use crate::adapters::{
-    decision_output_contract_prompt, parse_adapter_decision_json, AdapterDecision, AdapterError,
-    CycleContext, DecisionAdapter,
+    decision_output_contract_prompt, effective_buy_funds_prompt_banner,
+    hydrated_options_prompt_banner, parse_adapter_decision_json,
+    unprotected_holdings_prompt_banner, wash_sale_cooldown_prompt_banner,
+    watched_symbols_prompt_banner, AdapterDecision, AdapterError, CycleContext, DecisionAdapter,
 };
 use crate::dlp::redact_secrets;
 use crate::quantvibe_client::is_loopback_host;
@@ -158,6 +160,25 @@ pub fn build_openai_system_prompt(ctx: &CycleContext) -> String {
             fb_lines.join("\n")
         ));
     }
+    if let Some(banner) = unprotected_holdings_prompt_banner(&ctx.unprotected_holdings) {
+        sections.push(banner);
+    }
+    if let Some(banner) = wash_sale_cooldown_prompt_banner(
+        ctx.risk_policy.wash_sale_policy,
+        &ctx.wash_sale_cooldowns,
+    ) {
+        sections.push(banner);
+    }
+    let buy_funds = ctx.effective_buy_funds_summary();
+    sections.push(effective_buy_funds_prompt_banner(&buy_funds));
+    if let Some(banner) = watched_symbols_prompt_banner(&ctx.watched_symbols) {
+        sections.push(banner);
+    }
+    if let Some(banner) =
+        hydrated_options_prompt_banner(&ctx.option_chains, ctx.risk_policy.allow_options)
+    {
+        sections.push(banner);
+    }
     sections.push(decision_output_contract_prompt("openai_compatible"));
     sections.join("\n\n---\n")
 }
@@ -182,6 +203,7 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
     async fn decide(&self, ctx: &CycleContext) -> Result<AdapterDecision, AdapterError> {
         let system_prompt = build_openai_system_prompt(ctx);
 
+        let effective_buy_funds = ctx.effective_buy_funds_summary();
         let user_payload = serde_json::to_string_pretty(&json!({
             "run_id": ctx.run_id,
             "agent_id": ctx.agent_id,
@@ -192,9 +214,13 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
             "permission_summary": ctx.permission_summary,
             "permission_feedback": ctx.permission_feedback,
             "account": ctx.account,
+            "effective_available_buy_funds": effective_buy_funds,
             "open_orders": ctx.open_orders,
+            "unprotected_holdings": ctx.unprotected_holdings,
+            "wash_sale_cooldowns": ctx.wash_sale_cooldowns,
             "quotes": ctx.quotes,
             "ground_truth": ctx.ground_truth,
+            "option_chains": ctx.option_chains,
             "desk_cards": ctx.desk_cards,
         }))
         .map_err(|e| AdapterError::Parse(e.to_string()))?;
@@ -319,12 +345,99 @@ mod tests {
             market_session: None,
             permission_summary: None,
             permission_feedback: Vec::new(),
+            unprotected_holdings: Vec::new(),
+            wash_sale_cooldowns: Vec::new(),
+            watched_symbols: Vec::new(),
+            option_chains: BTreeMap::new(),
         };
         let prompt = build_openai_system_prompt(&ctx);
         assert!(prompt.contains("GroundTruthPacks"));
         assert!(prompt.contains("{SYMBOL}.{metric}"));
         assert!(prompt.contains("account.*"));
         assert!(prompt.contains("*.average_cost"));
+        assert!(prompt.contains("STAGE_A_BUY_FUNDS_CAP"));
+    }
+
+    #[test]
+    fn openai_prompt_surfaces_hydrated_options_and_effective_buy_funds_cap() {
+        use crate::wire::{HydratedOptionChain, HydratedOptionContract};
+
+        let mut option_chains = BTreeMap::new();
+        option_chains.insert(
+            "NVDA".to_string(),
+            HydratedOptionChain {
+                underlying: "NVDA".to_string(),
+                spot_price: 148.50,
+                as_of_utc: "2026-06-01T15:00:00Z".to_string(),
+                pricing_source: "live_option_chain".to_string(),
+                calls: vec![HydratedOptionContract {
+                    occ_symbol: "NVDA260619C00150000".to_string(),
+                    option_type: "CALL".to_string(),
+                    strike: 150.0,
+                    expiration: "2026-06-19".to_string(),
+                    dte: 18,
+                    bid: Some(5.10),
+                    ask: Some(5.30),
+                    mark: 5.20,
+                    delta: Some(0.49),
+                    iv: Some(0.54),
+                    volume: Some(1200),
+                    open_interest: Some(4500),
+                }],
+                puts: vec![],
+            },
+        );
+        let risk_policy = RiskPolicy {
+            allow_options: true,
+            allow_margin: false,
+            ..RiskPolicy::default()
+        };
+        let ctx = CycleContext {
+            run_id: "run-opt-1".to_string(),
+            agent_id: "ag_live-personal".to_string(),
+            template: ParsedTemplate {
+                slug: "system-short-term-alpha".to_string(),
+                name: "Short Term Alpha".to_string(),
+                summary: "Alpha".to_string(),
+                category: "momentum".to_string(),
+                version: "1.0.0".to_string(),
+                recommended_adapter: crate::config::AdapterKind::OpenAiCompatible,
+                risk_profile: Default::default(),
+                required_mcp_tools: vec![],
+                body_markdown: "Focus on high-beta momentum.".to_string(),
+                raw_markdown: "Focus on high-beta momentum.".to_string(),
+                content_sha256: compute_content_sha256("Focus on high-beta momentum."),
+            },
+            account: AccountSnapshot {
+                as_of_utc: "2026-06-01T15:00:00Z".to_string(),
+                equity_nav: FixedDecimal::from_str_exact("5023.71").unwrap(),
+                cash: FixedDecimal::from_str_exact("3000.00").unwrap(),
+                buying_power: FixedDecimal::from_str_exact("5023.71").unwrap(),
+                non_marginable_buying_power: Some(FixedDecimal::from_str_exact("584.36").unwrap()),
+                last_equity: FixedDecimal::from_str_exact("5020.22").unwrap(),
+                ..Default::default()
+            },
+            open_orders: vec![],
+            quotes: BTreeMap::new(),
+            ground_truth: BTreeMap::<String, GroundTruthPackProto>::new(),
+            desk_cards: BTreeMap::new(),
+            symbols: vec!["NVDA".to_string()],
+            benchmark_symbol: "SPY".to_string(),
+            risk_policy,
+            market_session: None,
+            permission_summary: None,
+            permission_feedback: Vec::new(),
+            unprotected_holdings: Vec::new(),
+            wash_sale_cooldowns: Vec::new(),
+            watched_symbols: vec!["NVDA".to_string()],
+            option_chains,
+        };
+        let prompt = build_openai_system_prompt(&ctx);
+        assert!(prompt.contains("HYDRATED_OPTION_CHAINS"));
+        assert!(prompt.contains("NVDA260619C00150000"));
+        assert!(prompt.contains("mark=$5.20"));
+        assert!(prompt.contains("effective_available_buy_funds: $584.36"));
+        assert!(prompt.contains("binding_cap=`non_marginable_buying_power`"));
     }
 
     #[test]
