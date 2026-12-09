@@ -24,6 +24,7 @@ services:
     environment:
       QUANTVIBE_API_BASE_URL: ${QUANTVIBE_API_BASE_URL:-https://api.quantvibe.app}
       QUANTVIBE_MCP_BASE_URL: ${QUANTVIBE_MCP_BASE_URL:-https://mcp.quantvibe.app}
+      QUANTVIBE_AGENT_ID: ${QUANTVIBE_AGENT_ID:-}
       QUANTVIBE_API_KEY: ${QUANTVIBE_API_KEY:-}
       TRADE_GATEWAY_URL: ${TRADE_GATEWAY_URL:-http://quantvibe-trade-gateway:8788}
       TRADE_GATEWAY_TOKEN: ${TRADE_GATEWAY_TOKEN:?请在 .env 中配置 >=16 位随机 TRADE_GATEWAY_TOKEN（或运行 ./nas-manage.sh up 自动生成）}
